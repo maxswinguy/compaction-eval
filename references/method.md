@@ -39,7 +39,7 @@ Later user messages that restate or correct something established before the com
 The summary is not the only route by which the session's content reaches the compacted agent, so the self-test scrubs the others too. A self-test that leaves one open is not a fair control: it tests the route, not the eval. The routes, all measured on 2026-11-07:
 
 - **Kept messages.** Claude Code keeps the last messages word for word after the summary (`compactMetadata.preservedMessages`). They sit before the boundary in the file and are re-linked when the session loads. On four compactions they held the agent's last reply (1,505 to 5,842 characters, a closing recap three times) and the user's answer to it ("Yes, close them" answered an item exactly). With them and the next routes kept (only re-attached files blanked), gutted summaries scored 41.3 to 51.1% on three of them.
-- **Re-attached files** (recently read or written files; since about Claude Code 2.1.337, pointers to them instead, see the next route). A session that had written its own handoff files kept 14 of 15 checked facts in them, and a gutted summary scored 71.9%.
+- **Re-attached files** (recently read or written files; since Claude Code 2.1.335 to 2.1.337, pointers to them instead, see the next route). A session that had written its own handoff files kept 14 of 15 checked facts in them, and a gutted summary scored 71.9%.
 - **Notes naming a file read before** (`compact_file_reference`), and the **names of the re-attached files**. A blanked file's path still answered an item exactly.
 - **The skills invoked before the compaction**, with the arguments they were called with (an id from a notes app answered an item).
 - **The original session id**, in the stored environment block (the scratchpad path). It answered an item asking for the session's id prefix.
@@ -90,6 +90,19 @@ Claude Code writes no settings snapshot into the transcript, so the log's `setti
 
 Scores on forked sessions are shown in a section of their own and left out of the totals (since 2026-11-28; see below). The overview reads the fork from the transcript, or from the run's facts when the transcript is gone; runs logged before 2026-11-26 have no fork facts, so a fork whose transcript is gone would be counted.
 
+## How old a score is
+
+Claude Code keeps changing what a compaction does, so a score describes the behaviour that made it. `score_age` decides which scores still describe what the user gets.
+
+1. **What came back.** For each compaction, it reads which kinds of records Claude Code put back between the boundary and the agent's first reply (`comes_back` in the log): recent files, pointers to files, the skills in use, and so on. Setup records, which every session gets, and messages the user typed are left out. When the transcript is gone, it uses the log line, or for older lines the run's own folder, which can also list a record attached later in the session.
+2. **Today.** The latest 10 compactions on the computer (`recent_window`), scored or not, the eval's own copies left out. With fewer than five, the check says nothing.
+3. **What changed.** A kind of record has changed when at least 90% of the latest compactions have it, or at least 90% lack it, and some stretch of 10 consecutive scored compactions (or all of them, when there are fewer) differs from that by 50 points or more. Comparing stretches, not totals, keeps an old change visible once most scores are recent. No kind is named in advance, so a new one is found once it becomes usual. The other side of this: a lasting change in how you work that leaves its own kind of record would be reported too.
+4. **Like today's.** A score counts as like today's when it agrees with the latest compactions on every kind that changed. Below five (`min_scores_to_conclude`), the report says there are too few to conclude. A score whose behaviour can't be read counts in neither group.
+
+Versions are not used to group, because there are too many: 19 in 11 weeks on one computer, and some changes reach people gradually. They are used for a second warning, since a change in how the summary is written, or in when a compaction fires, leaves no such trace.
+
+Replayed over one computer's history (about 290 compactions from October to December 2026), the check said nothing until 9 December, then reported that recent files no longer came back. They had started to go missing with a version first used there on 6 December. It raised no other alarm.
+
 ## Forks and sessions started from another session
 
 Two kinds of session carry another session's traces, and the eval treats them differently.
@@ -113,6 +126,7 @@ Pairs are kept out of `overview`, which names them as left out.
 
 - A score belongs to the version of Claude Code that made the compaction. What comes back after a compaction, when it fires and how the summary is written have all changed between versions (see [RESULTS.md](../RESULTS.md)), so compare scores made under the same behaviour.
 - The questions look for what the summary lost, never for what it states wrongly.
+- A score shows the agent before it does anything. If a hook or a habit of yours makes it re-read something after a compaction, the score does not show what that gives back.
 - One extraction decides what counts as must-carry; a different extractor may pick different items.
 - A judge can be wrong; repeated grading is not built in.
 - The replay runs on the current Claude Code version and system prompt, not the ones the session ran on; both are logged.

@@ -2,7 +2,18 @@
 
 What changed in compaction-eval, newest first.
 
-## December 2026
+## 19 December 2026, later the same day
+
+### Added
+
+- **Scores that know their age.** The skill finds what changed in your compactions since the ones you scored, by comparing what Claude Code puts back after them. `overview` now concludes on the scores that behave like your latest compactions and keeps the others for reference. `list` warns when there are too few to conclude, or when your compactions ran on a newer version than any you scored.
+- **Takeaways with an expiry**, in [RESULTS.md](RESULTS.md): what each one rests on, whether it still holds, and what would overturn it.
+
+### Changed
+
+- New log lines record what came back after the compaction. Older lines are read from their transcripts, so nothing has to be scored again.
+
+## 19 December 2026
 
 ### Added
 

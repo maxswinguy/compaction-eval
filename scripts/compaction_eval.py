@@ -58,6 +58,8 @@ DEFAULTS = {
     # Above this, the full side cannot be reopened whole: Claude Code compacts it first, or answers "Prompt is too
     # long". Measured on 1M-token models: 928,000 tokens reopened, 962,000 and above did not (2026-11 and 2026-12).
     "reopen_max_tokens": 950000,
+    "recent_window": 10,                     # "today's behaviour" is read from this many latest compactions
+    "min_scores_to_conclude": 5,             # fewer scores like today's: no conclusion, score more
     "capture_timeout_s": 180,                # the free request capture of the self-test's leak check
 }
 
@@ -72,6 +74,8 @@ GENERIC_ATTACHMENTS = {
     "hook_success", "hook_additional_context", "credential_org", "remote_session_change",
     "prompt_snapshot", "thinking_drop",
 }
+# Session content that follows from what the user did, not from how Claude Code compacts.
+USER_ATTACHMENTS = {"queued_command"}
 LISTING_ATTACHMENTS = {"deferred_tools_delta", "mcp_instructions_delta", "skill_listing", "agent_listing_delta"}
 SCRUBBED = "(removed for the compaction-eval self-test)"
 EVAL_COMMAND = "<command-name>/compaction-eval</command-name>"
@@ -460,6 +464,9 @@ def analyze(t, boundary_line=None):
             "kept_reply_chars": kept_reply_chars,
             "session_attachments": sum(1 for s in session_atts
                                        if first_post_asst is None or s["idx"] < first_post_asst),
+            "comes_back": sorted({s["type"] for s in session_atts
+                                  if (first_post_asst is None or s["idx"] < first_post_asst)
+                                  and s["type"] not in USER_ATTACHMENTS}),
             "forked_from": t.forked_from,
             "fork_line": t.fork_line,
             "child_of": t.child_of,
@@ -1279,6 +1286,19 @@ def cmd_list(args, cfg):
         print(f"{r['modified']}  {r['session']}  {r['compactions']} compaction(s)  {r['project']}")
     if not rows:
         print(f"No compacted sessions among the {args.limit} most recent transcripts.")
+    print_age(cfg)
+
+
+def print_age(cfg, results_dir=None):
+    """The age of the logged scores, for free, where a compaction is being chosen. Silent with nothing logged."""
+    try:
+        _, lines = load_log(cfg, results_dir)
+    except SystemExit:
+        return
+    # Scores on forks stay out, as in the overview.
+    rows = [r for r in overview_rows(lines, cfg)[0] if not (row_behaviour(r) or {}).get("in_fork")]
+    for line in age_lines(score_age(rows, cfg), cfg):
+        print(line)
 
 
 def plan_data(args, cfg):
@@ -1726,6 +1746,169 @@ def overview_rows(lines, cfg):
     return rows, left_out
 
 
+# ---------------------------------------------------------------- how old a score is
+#
+# Claude Code changes what a compaction keeps, so a score describes the behaviour that made it. Versions are too
+# many to group by (19 in 11 weeks on one machine), and some changes reach people gradually, so the behaviour is
+# read from the transcript: the kinds of records Claude Code puts back before the agent's first reply. Nothing
+# here names a change in advance. A kind of record counts as changed when the latest compactions nearly all have
+# it, or nearly all lack it, and an earlier stretch of scores was clearly the other way. What leaves no trace (how
+# the summary is written, when a compaction fires) is invisible here, so newer versions are pointed out as well.
+
+COMES_BACK = {"file": ("recent files are put back", "recent files are no longer put back"),
+              "compact_file_reference": ("pointers to files are left", "pointers to files are no longer left"),
+              "invoked_skills": ("the skills in use are put back", "the skills in use are no longer put back"),
+              "task_status": ("background tasks are listed", "background tasks are no longer listed")}
+
+
+def compactions_in(path, only_line=None):
+    """Each compaction of a transcript, read quickly: when, which version, what came back before the first reply."""
+    out, cur, first_id = [], None, None
+    with open(path, "rb") as fh:
+        for n, raw in enumerate(fh, 1):
+            if first_id is None:
+                m = re.search(rb'"sessionId":\s*"([^"]+)"', raw)
+                first_id = m.group(1).decode() if m else None
+            if cur is None and b"compact_boundary" not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("type") == "system" and d.get("subtype") == "compact_boundary":
+                cur = None
+                if only_line is None or n == only_line:
+                    cur = {"uuid": d.get("uuid"), "line": n, "at": d.get("timestamp") or "", "version": d.get("version"),
+                           "types": set(), "in_fork": first_id not in (None, d.get("sessionId"))}
+                    out.append(cur)
+            elif cur is not None and d.get("type") == "attachment":
+                ty = (d.get("attachment") or {}).get("type")
+                if ty not in GENERIC_ATTACHMENTS | USER_ATTACHMENTS:
+                    cur["types"].add(ty)
+            elif cur is not None and d.get("type") == "assistant" and not d.get("isSidechain"):
+                cur = None
+                if only_line is not None:
+                    break
+    return out
+
+
+def latest_compactions(cfg, n):
+    """The n latest compactions on this computer, newest last. The eval's own copies do not count, and a compaction
+    copied into a fork counts once."""
+    own = PROJECTS / slug(Path(cfg["work_dir"]).resolve())
+    files = sorted((p for p in PROJECTS.glob("*/*.jsonl") if p.parent != own), key=lambda p: p.stat().st_mtime, reverse=True)
+    found = {}
+    for p in files:
+        if len(found) >= n:
+            oldest = parse_ts(sorted(c["at"] for c in found.values())[-n])
+            if oldest and p.stat().st_mtime < oldest.timestamp():
+                break   # nothing in an older file can be more recent
+        try:
+            for c in compactions_in(p):
+                if parse_ts(c["at"]):
+                    found.setdefault(c["uuid"] or (p.name, c["line"]), c)
+        except (OSError, ValueError):
+            continue
+    return sorted(found.values(), key=lambda c: c["at"])[-n:]
+
+
+def row_behaviour(row):
+    """What came back after a scored compaction: from its transcript, else from what the run recorded, else None."""
+    x = row["x"]
+    for p in sorted(PROJECTS.glob(f"*/{row['sid']}.jsonl"))[:1]:
+        try:
+            got = compactions_in(p, row["line"])
+            if got:
+                return got[0]
+        except OSError:
+            pass
+    if x.get("comes_back") is not None and x.get("boundary_at"):
+        return {"at": x["boundary_at"], "version": x.get("claude_code_version"), "types": set(x["comes_back"]),
+                "in_fork": bool(x.get("in_fork"))}
+    # Lines logged before December 2026: the run folder lists what came back, along with anything attached later on.
+    try:
+        run = json.loads((Path(x["run_dir"]) / "run.json").read_text())
+        f = run["facts"]
+        return {"at": f["boundary_at"], "version": f.get("claude_code_version"),
+                "types": ({a["type"] for a in run["session_attachments"]} - USER_ATTACHMENTS)
+                | ({"file"} if f.get("reattached_files") else set()),
+                "in_fork": bool(f.get("forked_from") and (f.get("fork_line") or 0) < (row["line"] or 0))}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def version_key(v):
+    return tuple(int(n) for n in re.findall(r"\d+", v or "")[:3])
+
+
+def what_changed(scored, recent, window):
+    """{kind of record: is it there today} for each kind whose presence changed between the scores and now."""
+    if len(recent) < 5:
+        return {}
+    everything = sorted([b for b in scored if b], key=lambda b: b["at"])
+    size = min(window, len(everything))
+    if size < 5:
+        size = len(everything)
+    changed = {}
+    for ty in sorted(set().union(*(b["types"] for b in everything + recent))) if everything else []:
+        now = sum(ty in b["types"] for b in recent) / len(recent)
+        if 0.1 < now < 0.9:
+            continue
+        spans = [everything[i:i + size] for i in range(len(everything) - size + 1)]
+        if any(abs(sum(ty in b["types"] for b in span) / len(span) - now) >= 0.5 for span in spans):
+            changed[ty] = now > 0.5
+    return changed
+
+
+def score_age(rows, cfg):
+    """How the scored compactions compare with the latest ones on this computer. Marks each row `like_today`."""
+    recent = latest_compactions(cfg, cfg["recent_window"])
+    for r in rows:
+        r["behaviour"] = row_behaviour(r)
+    changed = what_changed([r["behaviour"] for r in rows], recent, cfg["recent_window"])
+    for r in rows:
+        b = r["behaviour"]
+        r["like_today"] = bool(b) and all((ty in b["types"]) == there for ty, there in changed.items())
+    if not changed:
+        for r in rows:
+            r["like_today"] = True
+    scored = [version_key(r["x"].get("claude_code_version")) for r in rows]
+    newest = max(scored, default=())
+    return {"recent": recent, "changed": changed, "like": sum(r["like_today"] for r in rows), "of": len(rows),
+            "unknown": sum(r["behaviour"] is None for r in rows) if changed else 0,
+            "newest_scored": ".".join(map(str, newest)),
+            "newer": sum(version_key(c["version"]) > newest for c in recent) if newest else 0}
+
+
+def age_lines(age, cfg):
+    """The age of the scores, in plain words, or [] when there is nothing to say."""
+    recent = age["recent"]
+    if not age["of"] or len(recent) < 5:
+        return []
+    vs = sorted({c["version"] for c in recent if c["version"]}, key=version_key)
+    span = "an unrecorded version" if not vs else vs[0] if len(vs) == 1 else f"{vs[0]} to {vs[-1]}"
+    out = []
+    if age["changed"]:
+        what = "; ".join(COMES_BACK.get(ty, (f"`{ty}` records now appear", f"`{ty}` records no longer appear"))[0 if there else 1]
+                         for ty, there in age["changed"].items())
+        out.append(f"Compaction changed on this computer: {what}. {age['like']} of your {age['of']} scores come from "
+                   f"compactions that behaved like your last {len(recent)} (Claude Code {span}).")
+    else:
+        out.append(f"Your {age['of']} score{'s' if age['of'] != 1 else ''} and your last {len(recent)} compactions "
+                   f"(Claude Code {span}) show no difference in what comes back afterwards.")
+    if age.get("unknown"):
+        out.append(f"{age['unknown']} more could not be read, so they count in neither group.")
+    if age["like"] < cfg["min_scores_to_conclude"]:
+        need = cfg["min_scores_to_conclude"] - age["like"]
+        out.append(f"That is too few to conclude on what you get today: score about {need} more recent "
+                   f"compaction{'s' if need != 1 else ''} before relying on older results.")
+    if age["newer"]:
+        out.append(f"{age['newer']} of the last {len(recent)} ran on a version newer than any you scored (the newest is "
+                   f"{age['newest_scored']}). A change in how the summary is written leaves no trace to compare, so check "
+                   "Claude Code's change list, or score one of them.")
+    return out
+
+
 def overview_transcript(row):
     """The row's transcript, or None when it is gone or unreadable."""
     hits = sorted(PROJECTS.glob(f"*/{row['sid']}.jsonl"))
@@ -1762,8 +1945,7 @@ def overview_fork(row, t):
 
 
 def build_overview(lines, cfg):
-    """A plain-language report across every logged compaction, in the shape approved on 2026-11-08
-    (trials/2026-11_compaction-evals/overview-draft-2026-11-08.md): conclusion first, session names, what
+    """A plain-language report across every logged compaction, in the shape approved on 2026-11-08: conclusion first, session names, what
     each kind of thing kept, what it means per setting, and what the data cannot support."""
     rows, left_out = overview_rows(lines, cfg)
     if not rows:
@@ -1793,28 +1975,50 @@ def build_overview(lines, cfg):
     priced = [r for r in rows if r["cost"] and r["cost"].get("calls") and r["cost"].get("net_saved_usd") is not None]
     net = sum(r["cost"]["net_saved_usd"] for r in priced)
     n = len(rows)
+    age = score_age(rows, cfg)
+    split = bool(age["changed"]) and age["like"] < n
     idle = [r for r in rows if kind_of(r["x"]) in ("idle_returned", "idle_unattended")]
 
-    head = (f"**Across {n} compaction{'s' if n != 1 else ''}, the agent kept {tot['kept']} of the {tot['items']} things "
-            f"that mattered, blurred {tot['distorted']} and lost {tot['lost']}, and the compactions saved about "
-            f"${net:.0f} of API-priced work on what followed. "
-            f"{NUM_WORDS[critical] if critical < len(NUM_WORDS) else critical} of the {missing} blurred or lost items "
-            "would have led to a wrong action.**")
+    def headline(rs, opening):
+        t = {k: sum(r["tot"][k] for r in rs) for k in ("items", "kept", "distorted", "lost")}
+        crit = sum(r["x"].get("critical_losses") or 0 for r in rs)
+        saved = sum(r["cost"]["net_saved_usd"] for r in rs if r in priced)
+        return (f"**{opening}, the agent kept {t['kept']} of the {t['items']} things that mattered, blurred {t['distorted']} "
+                f"and lost {t['lost']}, and the compactions saved about ${saved:.0f} of API-priced work on what followed. "
+                f"{NUM_WORDS[crit] if crit < len(NUM_WORDS) else crit} of the {t['distorted'] + t['lost']} blurred or lost "
+                "items would have led to a wrong action.**")
+
+    count = lambda k: f"{k} compaction{'s' if k != 1 else ''}"
+    if not split:
+        head = headline(rows, f"Across {count(n)}")
+    else:
+        like, older = [r for r in rows if r["like_today"]], [r for r in rows if not r["like_today"] and r["behaviour"]]
+        head = (headline(like, f"Across the {count(len(like))} that behaved like the ones you get today")
+                if len(like) >= cfg["min_scores_to_conclude"] else
+                f"**Only {len(like)} of your {n} scores come from compactions that behave like the ones you get today: too few "
+                "to conclude.**")
+        if older:
+            head += "\n\n" + headline(older, f"Earlier behaviour, for reference only: across {count(len(older))}").replace("**", "")
     L = ["# What your compactions gave up and what they saved", "",
          f"*Generated {dt.date.today().isoformat()} from the compaction log. Length limit: {OVERVIEW_WORD_LIMIT} words at five "
          f"compactions, one more table row for each further one, and at most {OVERVIEW_CRITICAL_SHOWN} critical items listed.*",
          "", head, ""]
+    lines_age = age_lines(age, cfg)
+    if lines_age:
+        L += ["## How old these scores are", "", " ".join(lines_age), ""]
     kind = ("All are idle compactions" if len(idle) == n else f"{len(idle)} of the {n} are idle compactions")
     L += [f"{kind}: Claude Code compacted a long session while you were away from it. The log does not record a setting "
           "being varied between them, so none shows which setting is better.", ""]
 
     L += ["## The five compactions" if n == 5 else "## The compactions", "",
-          "| Session | History removed (tokens) | Kept | Score | Critical | Net saved | First reply, with / without |",
-          "|---|---|---|---|---|---|---|"]
+          "| Session | " + ("Like today's | " if split else "")
+          + "History removed (tokens) | Kept | Score | Critical | Net saved | First reply, with / without |",
+          "|---|---|---|---|---|---|---|" + ("---|" if split else "")]
     for r in rows:
         c, x = r["cost"], r["x"]
         have = c and c.get("calls")
-        L.append(f"| {r['name']} | {c['history_removed_tokens']:,} | " if have else f"| {r['name']} | not available | ")
+        first = f"| {r['name']} | " + (("yes | " if r["like_today"] else "no | " if r["behaviour"] else "unknown | ") if split else "")
+        L.append(first + (f"{c['history_removed_tokens']:,} | " if have else "not available | "))
         L[-1] += (f"{r['tot']['kept']} of {r['tot']['items']} | {x.get('retention_pct'):g}% | {x.get('critical_losses')} | "
                   + (f"${c['net_saved_usd']:.2f} | ${c['first_reply_usd_with']:.2f} / ${c['first_reply_usd_without']:.2f} |"
                      if have and c.get("net_saved_usd") is not None else "not available | not available |"))
@@ -1835,22 +2039,28 @@ def build_overview(lines, cfg):
     kinds = {}
     for r in rows:
         for cat, c in r["cats"].items():
-            d = kinds.setdefault(cat, {"items": 0, "kept": 0})
-            d["items"] += c.get("items", 0)
-            d["kept"] += c.get("kept", 0)
+            d = kinds.setdefault(cat, {"items": 0, "kept": 0, "items_today": 0, "kept_today": 0})
+            for key in ("items", "kept"):
+                d[key] += c.get(key, 0)
+                d[key + "_today"] += c.get(key, 0) if r["like_today"] else 0
     ordered = sorted(kinds.items(), key=lambda kv: (-kv[1]["kept"] / max(kv[1]["items"], 1), kv[0]))
     label = lambda cat: KIND_LABELS.get(cat, cat.replace("_", " ").capitalize())
-    L += ["## What survives, by kind", "", "| Kind | Kept |", "|---|---|"]
-    L += [f"| {label(cat)} | {c['kept']} of {c['items']} ({100 * c['kept'] / max(c['items'], 1):.0f}%) |" for cat, c in ordered]
+    share = lambda kept, items: f"{kept} of {items} ({100 * kept / items:.0f}%)" if items else "none"
+    if split:
+        L += ["## What survives, by kind", "", "| Kind | Like today's | All scores |", "|---|---|---|"]
+        L += [f"| {label(cat)} | {share(c['kept_today'], c['items_today'])} | {share(c['kept'], c['items'])} |" for cat, c in ordered]
+    else:
+        L += ["## What survives, by kind", "", "| Kind | Kept |", "|---|---|"]
+        L += [f"| {label(cat)} | {share(c['kept'], c['items'])} |" for cat, c in ordered]
     best = [label(cat) for cat, c in ordered if c["kept"] == c["items"]]
     worst = label(ordered[-1][0])
-    note = (f"{' and '.join(best)} survived every time. " if best else "")
+    note = ("Over all the scores: " if split else "") + (f"{' and '.join(best)} survived every time. " if best else "")
     if len(ordered) > 1:
         note += f"{worst} fared worst."
     L += ["", note.strip(), ""]
 
     crit_items = []
-    for r in rows:
+    for r in sorted(rows, key=lambda r: not r["like_today"]):   # today's behaviour first: only some are shown
         try:
             items = json.loads((Path(r["x"]["run_dir"]) / "probe_scores.json").read_text())["items"]
         except (OSError, ValueError, KeyError):
@@ -1899,6 +2109,8 @@ def build_overview(lines, cfg):
     L += [" ".join(sentence) or "No replay or later messages were judged.", ""]
 
     L += ["## What this means for each setting", ""]
+    if split:
+        L += ["*Over all the scores, earlier behaviour included.*", ""]
     pidle = [r for r in idle if r in priced]
     if pidle:
         gains = [r["cost"]["first_reply_usd_without"] - r["cost"]["first_reply_usd_with"] for r in pidle]
@@ -2303,6 +2515,8 @@ def cmd_run(args, cfg):
         "prices_taken": prices["taken"], "run_dir": str(run_dir),
         "reattached_files": f["reattached_files"], "reattached_stripped": strip,
         "kept_messages": f["kept_messages"], "kept_reply_chars": f["kept_reply_chars"],
+        "comes_back": f["comes_back"], "boundary_at": f["boundary_at"],
+        "in_fork": bool(f["forked_from"] and (f["fork_line"] or 0) < a["boundary_line"]),
         "records_scrubbed": run.get("reattached_blanked") if strip else 0,
         "full_side_compacted": bool(full_compacted),
     }

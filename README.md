@@ -2,7 +2,7 @@
 
 A Claude Code skill that checks what a compaction lost, on your own sessions, so you can choose your compaction settings from evidence.
 
-> **Draft, not yet reviewed.** Claude (Anthropic's model) wrote this README, and Maxime Delavergne has not reviewed it yet. Publishing it unreviewed is the first step of his publishing process: the work is public while it is still being checked. The skill is also early: it has scored 58 real compactions from 40 sessions and passed a fair self-test on each of them, all on one person's sessions, 54 of them idle compactions. Treat its numbers as a starting point.
+> **Draft, not yet reviewed.** Claude (Anthropic's model) wrote this README, and Maxime Delavergne has not reviewed it yet. Publishing it unreviewed is the first step of his publishing process: the work is public while it is still being checked. The skill is also early: it has scored 63 real compactions from 43 sessions and passed a fair self-test on each of them, all on one person's sessions, 59 of them idle compactions. Treat its numbers as a starting point.
 >
 > **Who did what.** The idea is Maxime's. The design is a collaboration between Maxime and Claude. Claude built it, with Maxime supervising.
 
@@ -36,11 +36,13 @@ For each compaction you score, a readable report and one line in a log file.
 
 **Across compactions.** `overview` writes a plain-language report from the log, at any point and for free: what your compactions gave up and saved, what survived by kind, the critical items, what this means for each setting, and what the data cannot support. It counts a real score only when a fair self-test vouches for it on the same questions.
 
+**When your scores get old.** The skill compares what Claude Code puts back after your last 10 compactions with what it put back after the ones you scored. When that has changed, `overview` concludes on the scores that behave like today's, keeps the others for reference, and `list` tells you so whenever you pick a compaction. With fewer than five scores like today's, it says there are too few to conclude and how many to add. It also points out compactions made on a version newer than any you scored, because some changes leave no trace to compare.
+
 The report adds a short note on what kind of thing was lost. The log line records what the transcript proves about that compaction, so later you can compare like with like: the trigger, the token counts before and after, the model and effort, the Claude Code version, the idle-compaction notice, and bounds on the window and on the idle threshold. It also records your settings file as it stood when the eval ran, labelled as such. Claude Code writes no snapshot of the settings into the transcript, so that file can differ from what applied at the compaction.
 
-**Results so far, and how old they are.** 58 compactions from 40 sessions, all one person's, scored in November and December 2026 on Claude Code 2.1.286 to 2.1.347. The agent kept 1,744 of the 2,004 things that mattered, and 59 of the 260 it blurred or lost would have led to a wrong action. [RESULTS.md](RESULTS.md) has the details and what they cannot say.
+**Results so far, and how old they are.** 63 compactions from 43 sessions, all one person's, scored in November and December 2026 on Claude Code 2.1.286 to 2.1.352. On the 18 that behaved like today's compactions, the agent kept 542 of the 637 things that mattered, and 24 of the 95 it blurred or lost would have led to a wrong action. [RESULTS.md](RESULTS.md) has the earlier ones, the takeaways with what would overturn them, and what the results cannot say.
 
-**Compaction keeps changing.** [Claude Code's change list](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) mentions it in most recent releases, and some changes move the trade-off itself. Recent files are no longer put back after a compaction, and the default size limit on most 1M-token models is going down to about 400,000 tokens (2.1.334, rolling out). A score describes the compaction it measured, on the version that made it. Before relying on an older result, yours or the ones here, score a few recent compactions.
+**Compaction keeps changing.** [Claude Code's change list](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) mentions it in most recent releases, and some changes move the trade-off itself. Recent files are no longer put back after a compaction, and the default size limit on most 1M-token models is going down to about 400,000 tokens (2.1.334, rolling out). A score describes the compaction it measured, on the version that made it. Before relying on an older result, yours or the ones here, score a few recent compactions; the skill tells you when yours are out of date.
 
 ## Scope: where it was tested
 
@@ -131,7 +133,7 @@ Everything that decides the score is a plain file:
 
 - `prompts/` holds the instructions given to the extractor, the answering agents and the judges. Change what counts as "must carry" in `prompts/extract.md`.
 - The severity weights (1, 2, 4) and the credit for a distorted answer (0.5) are at the top of `scripts/compaction_eval.py`.
-- `config.json` sets the extractor and judge models, the number of turns replayed and the results folder.
+- `config.json` sets the extractor and judge models, the number of turns replayed, the results folder, and how the age of your scores is judged (`recent_window`, `min_scores_to_conclude`).
 
 If you change the scoring, start a new log file: scores from different rules don't compare. `python3 tests/test_reading.py` and `python3 tests/test_pairs.py` check the script for free.
 

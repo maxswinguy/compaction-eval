@@ -2,34 +2,41 @@
 
 Everything here comes from one person's sessions. Read it as an example of what the skill can tell you, not as a rating of compaction.
 
-> **These results have an age.** They were measured from November to December 2026, on compactions made by Claude Code 2.1.286 to 2.1.347. Compaction has changed several times over those versions and will change again. Before relying on a figure below, score a few of your own recent compactions.
+> **These results have an age.** They were measured in November and December 2026, on compactions made by Claude Code 2.1.286 to 2.1.352. Compaction changed during those weeks and will change again. The skill tells you when your own scores stop describing what you get; for the ones below, go by the versions.
 
-## The scores: 58 compactions from 40 sessions
+## The scores: 63 compactions from 43 sessions
 
-| | |
-|---|---|
-| Things that mattered, kept | 1,744 of 2,004 (87%) |
-| Blurred or lost | 135 and 125 |
-| Of those, would have led to a wrong action | 59 |
-| Weighted retention | 75.3% to 100%, average 91.8% |
-| Emptied summaries, on the self-tests | 0% to 9.6% |
-| Estimated saving on the calls that followed, net of writing the summaries | about $319 in all, at API list prices |
+In December, Claude Code stopped putting recently used files back into the conversation after a compaction. It leaves pointers to them instead, and Claude can read them again. So the scores are in two groups: the compactions that behaved like today's, with pointers only, and the earlier behaviour, with at least one file put back. Pointers only also happened now and then before December, so the first group spans versions too.
 
-54 of the 58 are idle compactions. 53 ran on Opus 5.5, 3 on Sonnet 5.5 and 2 on Fable 5.2. One session accounts for 12 of them. Two side sessions are left out, because their questions covered another session's work.
+| | Like today's | Earlier behaviour | All |
+|---|---|---|---|
+| Compactions | 18 | 45 | 63 |
+| Things that mattered, kept | 542 of 637 (85%) | 1,359 of 1,542 (88%) | 1,901 of 2,179 (87%) |
+| Blurred, lost | 54, 41 | 94, 89 | 148, 130 |
+| Of those, would have led to a wrong action | 24 | 38 | 62 |
+| Weighted retention, average | 90.8% | 92.5% | 92.0% |
+| Weighted retention, range | 79.3% to 97.6% | 75.3% to 100% | 75.3% to 100% |
+| Estimated saving on the calls that followed, net of writing the summaries, at API list prices | $89 | $257 | $346 |
+
+Emptied summaries scored 0% to 9.6% on the self-tests behind these scores. 59 of the 63 are idle compactions. 58 ran on Opus 5.5, 3 on Sonnet 5.5 and 2 on Fable 5.2. One session accounts for 12 of them. Two side sessions are left out, because their questions covered another session's work.
 
 ### By size of the session before the compaction
 
-| Tokens before | Compactions | Average retention | Critical losses each |
-|---|---|---|---|
-| Under 300,000 | 22 | 95.0% | 0.50 |
-| 300,000 and above | 36 | 89.8% | 1.33 |
+| Tokens before | Like today's | Earlier behaviour |
+|---|---|---|
+| 200,000 to 300,000 | 92.8%, 1.00 critical losses each (4) | 95.4%, 0.39 (18) |
+| 300,000 to 400,000 | 93.4%, 1.17 (6) | 90.6%, 0.64 (11) |
+| 400,000 to 600,000 | 87.1%, 1.57 (7) | 91.0%, 1.33 (9) |
+| 600,000 and above | 92.7%, 2.00 (1) | 90.0%, 1.71 (7) |
 
-### By kind of compaction
+Two readings, neither controlled. More of what matters critically is lost as sessions grow, under both behaviours. And critical losses are higher without files in every row, but the gap is uneven, the groups are small, and it narrowed when five more compactions were scored. It may not be there at all.
+
+### By kind of compaction, all scores
 
 | Kind | Compactions | Average retention |
 |---|---|---|
-| Idle, the user came back | 40 | 92.0% |
-| Idle, nobody came back | 14 | 93.0% |
+| Idle, the user came back | 44 | 92.2% |
+| Idle, nobody came back | 15 | 93.3% |
 | Session grew too large | 3 | 85.8% |
 | Asked for by hand | 1 | 83.0% |
 
@@ -37,28 +44,28 @@ The last two are too few to compare with the others.
 
 ### By kind of information
 
-| Kind | Kept | Critical losses |
-|---|---|---|
-| Rulings | 275 of 296 (93%) | 10 |
-| Exact ids and paths | 403 of 446 (90%) | 5 |
-| Constraints ("never do X") | 268 of 301 (89%) | 21 |
-| Open tasks | 193 of 221 (87%) | 11 |
-| Decisions | 148 of 176 (84%) | 2 |
-| Facts | 457 of 564 (81%) | 10 |
+| Kind | Like today's | All | Critical losses, all |
+|---|---|---|---|
+| Rulings | 83 of 92 (90%) | 307 of 330 (93%) | 10 |
+| Exact ids and paths | 135 of 144 (94%) | 437 of 482 (91%) | 6 |
+| Constraints ("never do X") | 100 of 114 (88%) | 299 of 333 (90%) | 21 |
+| Open tasks | 59 of 71 (83%) | 205 of 236 (87%) | 12 |
+| Decisions | 44 of 56 (79%) | 167 of 196 (85%) | 2 |
+| Facts | 121 of 160 (76%) | 486 of 602 (81%) | 11 |
 
-## What changed in compaction along the way
+## Takeaways, and what would overturn them
 
-Claude Code used to put recently used files back into the conversation after a compaction. Counting all 282 compactions on this computer on 18 December, scored or not: before version 2.1.335, 217 of 239 got at least one file back; on 2.1.335, 5 of 13; from 2.1.337 on, none of 30. Claude gets pointers to the files instead, and can read them again.
-
-Of the 58 scores, 45 had at least one file put back and 13 had pointers only.
-
-| Tokens before | Files put back | Pointers only |
-|---|---|---|
-| 200,000 to 300,000 | 95.4%, 0.39 critical losses each (18) | 92.8%, 1.00 (4) |
-| 300,000 to 400,000 | 90.6%, 0.64 (11) | 92.8%, 1.50 (4) |
-| 400,000 to 600,000 | 91.0%, 1.33 (9) | 83.6%, 2.20 (5) |
-
-Critical losses are higher without files at all three sizes, while the average score goes both ways. The groups are small and nothing was controlled, so this is a lead, not a finding. The 7 sessions above 600,000 tokens all had files put back.
+| Takeaway | Rests on | Status in December 2026 | What would overturn it |
+|---|---|---|---|
+| From inside a session, you can't see what a compaction lost | How compaction works: the agent only has the summary | Holds on any version | Compaction that keeps everything |
+| A score means nothing until an emptied summary scores near 0 on the same compaction | Self-tests at 41% to 72% while other routes were left open | Holds on any version | Nothing seen so far |
+| More is lost critically above about 300,000 tokens | 0.50 critical losses each under it (22 compactions), 1.24 above (41) | Same direction under both behaviours, but less marked in those like today's (1.00 and 1.43, with only 4 under 300,000) | Ten or so recent compactions above 300,000 with few critical losses |
+| Rules and prohibitions are the most common critical loss | 21 of 62 | Holds so far: 8 of 24 in compactions like today's | Another kind taking the lead in recent scores |
+| Facts survive worst | 81%, and 76% in compactions like today's | Holds so far | Same |
+| A compaction nobody came back to keeps about as much | 15 compactions at 93.3% and 0.67 critical losses each, against 44 at 92.2% and 0.80 | Holds so far, both behaviours mixed | A gap of several points with more scores |
+| The summary often says the closing message is still to be sent | A text search: 196 of 282 summaries by 18 December | No sign of change, on few cases: 5 of 7 idle compactions from 2.1.347 on | The same search on more compactions by newer versions |
+| Re-reading the conversation gives back most of what was lost | The test below: six sessions, one run each | Recent and small | The same test on other sessions |
+| Files put back go with better scores | A correlation in the first rounds | **Outdated:** files no longer come back | |
 
 ## Two small tests
 
@@ -77,7 +84,7 @@ One run each. It tests recall, not what the agent does next. These conversations
 
 ## What these results cannot say
 
-- **Which setting is better.** No setting was varied between the 58.
+- **Which setting is better.** No setting was varied between the 63.
 - **Whether a loss cost anything in practice.** The score counts what the agent could no longer answer.
-- **What a summary states wrongly.** The questions look for what is missing. By a text search, 196 of the 282 summaries said a closing message still had to be sent. In 193 of those, Claude Code had kept a full last reply right beside the summary, so it had very likely been sent. No score counts that.
+- **What a summary states wrongly.** The questions look for what is missing, so no score counts a false statement such as the one about the closing message.
 - **How compaction does on your work.**
