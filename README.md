@@ -2,7 +2,7 @@
 
 A Claude Code skill that checks what a compaction lost, on your own sessions, so you can choose your compaction settings from evidence.
 
-> **Draft, not yet reviewed.** Claude (Anthropic's model) wrote this README, and Maxime Delavergne has not reviewed it yet. Publishing it unreviewed is the first step of his publishing process: the work is public while it is still being checked. The skill is also early: it has scored 24 real compactions from 11 sessions and passed a fair self-test on each of them, all on one person's sessions, 20 of them idle compactions. Treat its numbers as a starting point.
+> **Draft, not yet reviewed.** Claude (Anthropic's model) wrote this README, and Maxime Delavergne has not reviewed it yet. Publishing it unreviewed is the first step of his publishing process: the work is public while it is still being checked. The skill is also early: it has scored 58 real compactions from 40 sessions and passed a fair self-test on each of them, all on one person's sessions, 54 of them idle compactions. Treat its numbers as a starting point.
 >
 > **Who did what.** The idea is Maxime's. The design is a collaboration between Maxime and Claude. Claude built it, with Maxime supervising.
 
@@ -10,7 +10,7 @@ A Claude Code skill that checks what a compaction lost, on your own sessions, so
 
 When a Claude Code session gets long, Claude Code compacts it: it replaces the conversation history with a summary, so the session can go on with room to spare. It can also compact a long session that has sat idle for a while. A summary is shorter than the history, so something is always left out. Sometimes it doesn't matter. Sometimes it is the one file path, decision or "never do X" that the rest of the work depended on.
 
-Compaction is a trade-off, and you can move it. Claude Code exposes the settings, more openly than most tools, though not always clearly: how large the context can grow before it compacts (`autoCompactWindow`), whether idle sessions get compacted (`idleCompaction`) and from what size (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`). A larger window keeps more history, and every message then carries that larger history, which uses more of your plan or your budget. Turning idle compaction off keeps the full history after a break, and the whole of it is processed again when you come back. Which balance suits you depends on how you work: long single sessions or many short ones, work that leans on exact ids and paths or on broad direction.
+Compaction is a trade-off, and you can move it. Claude Code exposes the settings, though not always clearly: how large the context can grow before it compacts (`autoCompactWindow`), whether idle sessions get compacted (`idleCompaction`) and from what size (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`). A larger window keeps more history, and every message then carries that larger history, which uses more of your plan or your budget. Turning idle compaction off keeps the full history after a break, and the whole of it is processed again when you come back. Which balance suits you depends on how you work: long single sessions or many short ones, work that leans on exact ids and paths or on broad direction.
 
 From inside a session, you can't see what a compaction lost. The agent that lives on the summary doesn't know what is missing, and asking it to grade itself gives a guess. This skill measures it from the outside, on the transcript Claude Code keeps on disk, and logs each result with what can be known of the settings at that compaction. Over several sessions, the log and its overview show what your compactions gave up and what they saved.
 
@@ -30,7 +30,7 @@ For each compaction you score, a readable report and one line in a log file.
 | Incidents | Later messages where you had to restate or correct something the summary dropped. |
 | Net saved ($, estimated) | What the calls after the compaction would have cost more with the full history, at API list prices, minus an estimate of what writing the summary cost. |
 
-**What a real score measures.** The agent after a compaction has more than the summary: Claude Code also keeps the last few messages word for word (often the agent's last reply and your answer to it) and re-attaches the files used most recently. A real score counts everything the agent had, so when the kept reply is a recap or the re-attached files hold the session's facts, part of the score is theirs, not the summary's. `plan` warns when the kept reply is long, and every report lists the kept messages and re-attached files.
+**What a real score measures.** The agent after a compaction has more than the summary: Claude Code also keeps the last few messages word for word (often the agent's last reply and your answer to it). Until about version 2.1.335 (December 2026) it also put back the files used most recently; newer versions leave pointers to them. A real score counts everything the agent had, so when the kept reply is a recap, or files came back with the session's facts in them, part of the score is theirs, not the summary's. `plan` warns when the kept reply is long, and every report lists the kept messages and re-attached files.
 
 **What the saving measures.** It takes the calls that really followed the compaction, stopping where a session starts evaluating itself, and adds back the history the compaction removed, so you see what the compaction lost beside what it saved. It is an estimate, not a bill: a session that kept its full history might have gone differently, and would have reached its auto-compact limit and compacted anyway. On a Claude subscription nothing is billed per call, so read it as how much more of your usage limits the same work would have used.
 
@@ -38,9 +38,9 @@ For each compaction you score, a readable report and one line in a log file.
 
 The report adds a short note on what kind of thing was lost. The log line records what the transcript proves about that compaction, so later you can compare like with like: the trigger, the token counts before and after, the model and effort, the Claude Code version, the idle-compaction notice, and bounds on the window and on the idle threshold. It also records your settings file as it stood when the eval ran, labelled as such. Claude Code writes no snapshot of the settings into the transcript, so that file can differ from what applied at the compaction.
 
-**Results so far (24 compactions from 11 sessions, all one person's, read as examples only).** Of 840 scored items, the agent kept 725, blurred 62 and lost 53; 31 of those 115 would have led to a wrong action. Weighted retention ran from 78.4% to 100%. Rulings held best (120 of 132) and facts worst (174 of 215). At API list prices, the compactions saved an estimated $0.71 to $16.61 each on the calls that followed, about $113 in all. Half of the 24 come from one session compacted 12 times, so the totals lean on it: its 12 kept 402 of 431 items (93.3%), the other 12 kept 323 of 409 (79.0%). 20 were idle compactions, 3 fired because the session grew too large (80.4% to 93.2%) and 1 was manual: too few of each kind to compare them. Nothing was compared under two settings, so these results do not say which setting is better.
+**Results so far, and how old they are.** 58 compactions from 40 sessions, all one person's, scored in November and December 2026 on Claude Code 2.1.286 to 2.1.347. The agent kept 1,744 of the 2,004 things that mattered, and 59 of the 260 it blurred or lost would have led to a wrong action. [RESULTS.md](RESULTS.md) has the details and what they cannot say.
 
-The first of them: a 429,000-token session compacted to 54,000. Weighted retention 94.6%, with 1 critical loss among 33 scored items: the things lost were exact identifiers, while rulings, decisions and open tasks were kept. In the replay, the agent with the summary acted differently from the agent with the full history on all three turns (divergence 2 on a 0 to 3 scale, against a noise floor of 1), but the judge found the summary side's plan the better fit on two of them. The first self-test on that session, with only the summary gutted, scored 42.9%. It was not a fair test: the session still reached the agent through the kept messages and the re-attached files, and on other compactions the same leak gave a gutted summary 41% to 72%. With every route scrubbed, gutted summaries scored between 0.0% and 2.2% on each of the first five compactions (33 to 36 scored items each, against a bar of 10%), so the eval does tell an empty summary from a full one. On the 429,000-token session itself, the fair self-test scored 0.0% of 33. Every score since rests on a fair self-test of its own compaction; those scored 0% to 7.1%.
+**Compaction keeps changing.** [Claude Code's change list](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) mentions it in most recent releases, and some changes move the trade-off itself. Recent files are no longer put back after a compaction, and the default size limit on most 1M-token models is going down to about 400,000 tokens (2.1.334, rolling out). A score describes the compaction it measured, on the version that made it. Before relying on an older result, yours or the ones here, score a few recent compactions.
 
 ## Scope: where it was tested
 
@@ -77,17 +77,24 @@ The script runs the command-line `claude`, which keeps its own sign-in, separate
 In a fresh Claude Code session, not the one you want to score, ask "run the compaction eval" or "what did that compaction lose?", or type `/compaction-eval`. Running it from the session being scored adds turns to the transcript it measures and reopens the whole context at full price, so the script refuses unless you pass `--from-evaluated-session`. The skill:
 
 1. lists your sessions that have a compaction, or uses the one you name;
-2. shows what the compaction was and a priced estimate, before spending anything;
+2. shows what the compaction was and a priced estimate, before spending anything, and stops on a session too large to reopen (about 950,000 tokens);
 3. runs the self-test on each compaction before its real score: a deliberately emptied summary must score low on that compaction before its real score is trusted, since what leaks through depends on the session. The self-test also removes every other route by which the session reaches the agent (the kept messages, re-attached files, notes naming files, the skills invoked with their arguments, the session id), and a free leak check confirms nothing slips through before anything is spent;
 4. runs the probe, and asks before the more expensive replay;
 5. shows the headline numbers and where the report is.
 
-The script also runs on its own:
+The script also runs on its own. In order, for one compaction: look, run the self-test on an emptied summary, then score it on the same questions.
 
 ```bash
 python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py list
 python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py plan --session <session id>
-python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py run --session <session id> --counterfactual no
+python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py plant --session <session id> --mode gut --out emptied.txt
+python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py run --session <session id> --summary-override emptied.txt --counterfactual no
+python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py run --session <session id> --counterfactual no --reuse <the self-test's run folder>
+```
+
+The two `run` commands cost money or usage. These are free:
+
+```bash
 python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py leak-check --session <session id>
 python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py self-test-status --session <session id>
 python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py history
@@ -99,11 +106,15 @@ python3 ~/.claude/skills/compaction-eval/scripts/compaction_eval.py overview
 
 Results go to `~/.claude/compaction-evals/` unless you set another folder in `~/.claude/compaction-evals/config.json`.
 
+Two kinds of session are handled apart. A forked session, such as a "btw" side question, starts with its parent's records, so its questions cover the parent's work too: `plan` warns, and `overview` lists forks separately instead of adding them to the totals. A session started from another session carries the parent's id in Claude Code's own setup, which the real compacted agent has too, so the self-test does not count a question on that id as a leak. [references/method.md](references/method.md) has the details.
+
+**Comparing two ways to compact.** A compaction that happened can't tell you whether another choice would have done better. `pair` cuts a session just before one of its compactions, copies it twice, and compacts each copy with `/compact`, one plainly and one with instructions you give (`--instructions <file>`). Both copies share every message before the compaction, so one self-test and one question set serve both (`run --pair <folder> --reuse <self-test folder>`), and `pair-report` compares them item by item, for free. It spends two compactions to make the pair (about $0.45 each on a 139,000-token session), measures recall only (a copy has no turns after its compaction), and `pair --remove` deletes the copies.
+
 ## Cost
 
-Each run sends your session, at full size, to the model several times, so it is not cheap on a large session. `plan` prints an estimate at API list prices before anything runs, with the date those prices were taken. It also prices a run that reuses a self-test's questions, the one the normal flow pays (on the Substack Reader compaction: $1.69 for the probe, $8.74 with the replay), and warns when the replay would be a single short message. `check-pricing` compares them with Anthropic's current pricing page.
+Each run sends your session, at full size, to the model several times, so it is not cheap on a large session. `plan` prints an estimate at API list prices before anything runs, with the date those prices were taken. It also prices a run that reuses a self-test's questions, the one the normal flow pays (on one 665,000-token session: $1.69 for the probe, $8.74 with the replay), and warns when the replay would be a single short message. `check-pricing` compares them with Anthropic's current pricing page.
 
-Measured on the first session (425,000 tokens of context, answers on Opus 5.5): the self-test probe cost $7.39, the real probe $1.30 (reusing the self-test's questions), and the probe plus the three-turn replay $13.82. Re-running a self-test on its earlier questions (`--reuse`) cost $1.09 to $1.21, with a summary side of 102,000 to 113,000 tokens. The cost grows with the size of the session. On one session compacted 12 times, scoring every compaction (self-test and real probe each) cost $5.07 to $7.91 per compaction, $71.31 in all, more than the estimated $42 those compactions saved; for everyday use, score a sample.
+Measured on the first session (429,000 tokens, answers on Opus 5.5): the self-test probe cost $7.39, the real probe $1.30 (reusing the self-test's questions), and the probe plus the three-turn replay $13.82. Re-running a self-test on its earlier questions (`--reuse`) cost $1.09 to $1.21, with a summary side of 102,000 to 113,000 tokens. The cost grows with the size of the session. On one session compacted 12 times, scoring every compaction (self-test and real probe each) cost $5.07 to $7.91 per compaction, $71.31 in all, more than the estimated $42 those compactions saved; for everyday use, score a sample.
 
 Each report gives two cost figures: one from the price table, and Claude Code's own. Before 2026-11-07, Claude Code's own figure could be far too high (a $10.47 run reported $108.56), because the temporary copies carried the session's saved running cost, which Claude Code adds back on resume. The copies now leave it out; the price-table figure was right throughout.
 
@@ -122,7 +133,7 @@ Everything that decides the score is a plain file:
 - The severity weights (1, 2, 4) and the credit for a distorted answer (0.5) are at the top of `scripts/compaction_eval.py`.
 - `config.json` sets the extractor and judge models, the number of turns replayed and the results folder.
 
-If you change the scoring, start a new log file: scores from different rules don't compare.
+If you change the scoring, start a new log file: scores from different rules don't compare. `python3 tests/test_reading.py` and `python3 tests/test_pairs.py` check the script for free.
 
 ## Related work
 

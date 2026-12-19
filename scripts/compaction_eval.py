@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """compaction-eval: score how well a Claude Code compaction kept what mattered.
 
-Commands: list, plan, run, leak-check, self-test-status, history, tradeoff, overview, plant, check-pricing.
+Commands: list, plan, plant, run, pair, pair-report, leak-check, self-test-status, history, tradeoff, overview,
+check-pricing.
 
 Standard library only. The transcript is read, never written: answering agents
 run as headless `claude -p` resumes of temporary copies placed in a dedicated
@@ -54,6 +55,9 @@ DEFAULTS = {
     "full_side_min_context_ratio": 0.5,
     "kept_reply_warn_chars": 1000,           # plan warns when the reply kept after the summary is longer
     "replay_short_chars": 40,                # plan warns when the replay is one message at most this long
+    # Above this, the full side cannot be reopened whole: Claude Code compacts it first, or answers "Prompt is too
+    # long". Measured on 1M-token models: 928,000 tokens reopened, 962,000 and above did not (2026-11 and 2026-12).
+    "reopen_max_tokens": 950000,
     "capture_timeout_s": 180,                # the free request capture of the self-test's leak check
 }
 
@@ -68,6 +72,7 @@ GENERIC_ATTACHMENTS = {
     "hook_success", "hook_additional_context", "credential_org", "remote_session_change",
     "prompt_snapshot", "thinking_drop",
 }
+LISTING_ATTACHMENTS = {"deferred_tools_delta", "mcp_instructions_delta", "skill_listing", "agent_listing_delta"}
 SCRUBBED = "(removed for the compaction-eval self-test)"
 EVAL_COMMAND = "<command-name>/compaction-eval</command-name>"
 TOOL_CALL_ID = re.compile(r"^(srv)?toolu_\w+$")   # opaque ids that pair a tool call with its result
@@ -126,7 +131,9 @@ def parse_json(text):
         raise ValueError("empty reply")
     m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
     cand = m.group(1) if m else text[text.find("{"): text.rfind("}") + 1]
-    return json.loads(cand)
+    # strict=False accepts raw control characters inside strings: an extractor quoting `du` output
+    # copied a literal tab, and the strict parser killed the run (2026-11-21).
+    return json.loads(cand, strict=False)
 
 
 def write_json(path, data):
@@ -157,6 +164,22 @@ def is_real_user(rec):
         return False
     t = text_of(rec).strip()
     return bool(t) and not t.startswith("<")
+
+
+def is_synthetic(rec):
+    return (rec.get("message") or {}).get("model") == "<synthetic>"
+
+
+def typed_while_working(rec):
+    """A message the user typed while the agent was working. Claude Code stores it as an attachment, not as a user
+    record, so is_real_user never sees it. Returns its text, or an empty string."""
+    att = rec.get("attachment")
+    if not (isinstance(att, dict) and att.get("type") == "queued_command" and att.get("commandMode") == "prompt"):
+        return ""
+    if att.get("isMeta") or rec.get("isSidechain") or (att.get("origin") or {}).get("kind", "human") != "human":
+        return ""
+    text = text_of({"message": {"content": att.get("prompt")}}).strip()
+    return "" if text.startswith("<") else text
 
 
 def ctx_tokens(rec):
@@ -190,6 +213,29 @@ class Transcript:
         self.by = {r["uuid"]: i for i, r in enumerate(self.recs) if r.get("uuid")}
         self.boundaries = [i for i, r in enumerate(self.recs)
                            if r.get("type") == "system" and r.get("subtype") == "compact_boundary"]
+        # A forked ("btw") session's file starts with records copied from the session it was forked from,
+        # which carry that session's id; its own records start at the fork point.
+        own = self.path.stem
+        ids = [r.get("sessionId") for r in self.recs if r.get("sessionId")]
+        first_own = next((self.lineno[i] for i, r in enumerate(self.recs) if r.get("sessionId") == own), None)
+        forked = bool(ids) and ids[0] != own   # copied records come first; any other mix is not a fork
+        others = [s for s in ids if s != own]
+        self.forked_from = max(set(others), key=others.count) if forked else None
+        self.fork_line = first_own if forked else None
+        # A session the desktop app started from another session (a "child") has the parent's shared notes
+        # folder, side-session-notes/local_<parent id>, among the additional working directories of its
+        # environment snapshot. A text match on the kickoff ("Parent session") missed two of five (2026-11-27).
+        self.child_of = None
+        for r in self.recs:
+            att = r.get("attachment")
+            snap = att.get("snapshot") if isinstance(att, dict) and att.get("type") == "environment" else None
+            for d in (snap.get("additionalWorkingDirectories") or []) if isinstance(snap, dict) else []:
+                m = re.search(r"side-session-notes/(local_[0-9a-f-]{36})", str(d))
+                if m:
+                    self.child_of = m.group(1)
+                    break
+            if self.child_of:
+                break
 
     def chain_to(self, idx, stop_uuid=None):
         out, seen = [], set()
@@ -282,7 +328,10 @@ def analyze(t, boundary_line=None):
     if pre_leaf_uuid not in t.by:
         sys.exit("The compaction record does not point to a message before it.")
 
-    pre_assts = [j for j in range(bi) if t.recs[j].get("type") == "assistant" and not t.recs[j].get("isSidechain")]
+    # A "<synthetic>" record is one Claude Code writes itself ("No response requested." after a headless /compact):
+    # it has no model, no usage and no context size, so it never stands for the session's last call.
+    pre_assts = [j for j in range(bi) if t.recs[j].get("type") == "assistant" and not t.recs[j].get("isSidechain")
+                 and not is_synthetic(t.recs[j])]
     last_pre = t.recs[pre_assts[-1]] if pre_assts else None
     model = (last_pre or {}).get("message", {}).get("model")
     effort = None
@@ -332,7 +381,7 @@ def analyze(t, boundary_line=None):
     post_assts = [j for j in post if t.recs[j].get("type") == "assistant"]
     first_post_asst = post_assts[0] if post_assts else None
     first_reply_pos = post.index(first_post_asst) if first_post_asst is not None else len(post)
-    incident_msgs = [post[k] for k in range(first_reply_pos + 1, len(post)) if is_real_user(t.recs[post[k]])
+    incident_msgs = [post[k] for k in range(first_reply_pos + 1, len(post)) if (is_real_user(t.recs[post[k]]) or typed_while_working(t.recs[post[k]]))
                      and (eval_start is None or post[k] < eval_start)]
 
     ts_boundary = parse_ts(b.get("timestamp"))
@@ -344,6 +393,9 @@ def analyze(t, boundary_line=None):
                 and gap_h is not None and gap_h > 1)
     returned = any(ts_summary and parse_ts(t.recs[x["user_idx"]].get("timestamp"))
                    and parse_ts(t.recs[x["user_idx"]].get("timestamp")) > ts_summary for x in turns)
+    # Someone who only typed while the agent was working did come back.
+    returned = returned or any(ts_summary and typed_while_working(t.recs[j]) and (eval_start is None or j < eval_start)
+                               and (parse_ts(t.recs[j].get("timestamp")) or ts_summary) > ts_summary for j in post)
     if meta.get("trigger") == "manual":
         kind = "manual"
     elif meta.get("precomputed") and gap_h is not None and gap_h > 1:
@@ -408,16 +460,36 @@ def analyze(t, boundary_line=None):
             "kept_reply_chars": kept_reply_chars,
             "session_attachments": sum(1 for s in session_atts
                                        if first_post_asst is None or s["idx"] < first_post_asst),
+            "forked_from": t.forked_from,
+            "fork_line": t.fork_line,
+            "child_of": t.child_of,
         },
     }
+
+
+def too_large_to_reopen(facts, cfg):
+    """Why this compaction cannot be scored at its size, or None."""
+    size = max(facts["context_before_tokens"] or 0, facts["preTokens"] or 0)
+    if size <= cfg["reopen_max_tokens"]:
+        return None
+    return (f"The session held {size:,} tokens before this compaction. Above about {cfg['reopen_max_tokens']:,}, Claude "
+            "Code compacts the full-history copy when it reopens it, or refuses it, so there is no full side to "
+            "compare with and the self-test fails after it has been paid for.")
 
 
 def summary_gate(text):
     markers = [m for m in ("primary request", "pending", "current work", "key technical", "files and code",
                            "errors", "problem solving", "user messages", "next step")
                if m in text.lower()]
-    ok = len(text) >= 1500 and len(markers) >= 2
-    return {"passed": ok, "chars": len(text), "section_markers_found": len(markers)}
+    # The headings are written in the session's language, so the numbering counts too. On 291 summaries
+    # (2026-12-19), 290 had 9 or more sections numbered in a row from 1, the 13 that the English words had
+    # refused included; the other had 3 and was not a summary.
+    numbers = {int(n) for n in re.findall(r"^\s*(?:#{1,6}\s*)?(?:\*\*)?(\d{1,2})[.)]\s+\S", text, re.M)}
+    sections = 0
+    while sections + 1 in numbers:
+        sections += 1
+    ok = len(text) >= 1500 and (len(markers) >= 2 or sections >= 6)
+    return {"passed": ok, "chars": len(text), "section_markers_found": len(markers), "numbered_sections": sections}
 
 
 IDLE_NOTICE = "written while you were away"   # Claude Code's own message after an idle compaction
@@ -682,17 +754,11 @@ def leak_check(cfg, t, a, sum_upto, cut, override, scrubbed_sid, removed, model,
                             "is a fair control"}, req_sum, req_null)
     # Text that is not the session's: what a request with no session carries, and what the setup records
     # after the boundary carry (the skill listing, the instructions), which the self-test keeps.
-    setup = []
-    for j in range(a["bi"] + 1, sum_upto + 1):
-        att = t.recs[j].get("attachment")
-        if isinstance(att, dict) and att.get("type") in GENERIC_ATTACHMENTS:
-            _scrub_strings(t.recs[j], setup)
-    # A kept `environment` record is setup too: Claude Code rebuilds its "# Environment update" block from the
-    # copy's own session and folder whatever the record holds (2026-11-08), and the copy carries its own session id.
-    for r in a["kept"]:
-        att = t.recs[r["idx"]].get("attachment")
-        if isinstance(att, dict) and att.get("type") == "environment":
-            _scrub_strings(t.recs[r["idx"]], setup)
+    # Claude Code's own tool and skill listings can also sit among the kept messages; their standard sentences
+    # come back in any resumed request, so they are not the session's text either (2026-12-18).
+    setup = setup_strings(t, a, sum_upto) + [
+        json.dumps(r, ensure_ascii=False).replace("\\n", "\n") for r in t.recs
+        if isinstance(r.get("attachment"), dict) and r["attachment"].get("type") in LISTING_ATTACHMENTS]
     not_session = (req_null + "\n" + "\n".join(setup)).replace(t.path.stem, scrubbed_sid).lower()
     found_raw = [c for c in cans if c in req_raw and c.lower() not in not_session]
     found_sum = [c for c in cans if c in req_sum and c.lower() not in not_session]
@@ -712,24 +778,56 @@ def leak_check(cfg, t, a, sum_upto, cut, override, scrubbed_sid, removed, model,
     return check, req_sum, req_null
 
 
+def setup_strings(t, a, sum_upto):
+    """The strings of the setup records Claude Code writes after the boundary (GENERIC_ATTACHMENTS: the
+    environment block, the instructions, the skill listing, hook context), which the self-test keeps
+    because Claude Code rebuilds them for any session, compacted or not. A kept `environment` record is
+    setup too: Claude Code rebuilds its "# Environment update" block from the copy's own session and folder
+    whatever the record holds (2026-11-08), and the copy carries its own session id."""
+    setup = []
+    for j in range(a["bi"] + 1, sum_upto + 1):
+        att = t.recs[j].get("attachment")
+        if isinstance(att, dict) and att.get("type") in GENERIC_ATTACHMENTS:
+            _scrub_strings(t.recs[j], setup)
+    for r in a["kept"]:
+        att = t.recs[r["idx"]].get("attachment")
+        if isinstance(att, dict) and att.get("type") == "environment":
+            _scrub_strings(t.recs[r["idx"]], setup)
+    return setup
+
+
 def working_folders(t, upto):
     """The working folders recorded in a copy's records. Claude Code lists them as setup, whatever the summary says."""
     return sorted({t.recs[i]["cwd"] for i in range(upto + 1) if t.recs[i].get("cwd")})
 
 
-def answers_reachable(items, req_sum, req_null, working_folders=()):
+def answers_reachable(items, req_sum, req_null, working_folders=(), setup=(), in_setup=None):
     """Items whose literal answer (a path, an id, a number) is in the scrubbed request and not in the
     no-session one: a route the scrub does not cover. A working folder standing as a whole path is setup,
     not a route: on 2026-11-08 it failed two self-tests that scored 3.7% and 0.0%. A folder inside a longer
-    path still counts, and an answer the agent really gives from the listing still scores in the retention."""
+    path still counts, and an answer the agent really gives from the listing still scores in the retention.
+    An answer the setup records after the boundary carry (`setup`, from setup_strings) is setup too, the
+    same rule the leak check applies: on 2026-11-27 it failed four self-tests that scored 0% to 25.7%, three
+    of them sessions started from another session, whose parent id Claude Code writes into the environment
+    block and the instructions for messaging it. Those items' ids go into `in_setup` when a list is given,
+    so the run records what was excused."""
     home = str(Path.home())
     s_low = req_sum.replace(home, "~").lower()
     n_low = req_null.replace(home, "~").lower()
+    setup_low = "\n".join(str(s) for s in setup).replace(home, "~").lower()
     for w in sorted({str(w).replace(home, "~").lower() for w in working_folders}, key=len, reverse=True):
         s_low = re.sub(re.escape(w) + r"(?![\w./@-])", " ", s_low)
-    return [it["id"] for it in items if literals(it["answer"]) and
-            all(x.lower() in s_low for x in literals(it["answer"])) and
-            not all(x.lower() in n_low for x in literals(it["answer"]))]
+    out = []
+    for it in items:
+        lits = [x.lower() for x in literals(it["answer"])]
+        if not lits or not all(x in s_low for x in lits) or all(x in n_low for x in lits):
+            continue
+        if all(x in setup_low for x in lits):
+            if in_setup is not None:
+                in_setup.append(it["id"])
+            continue
+        out.append(it["id"])
+    return out
 
 
 def canaries(strings):
@@ -911,7 +1009,7 @@ def cost_side(t, a, prices):
     cache-read price, or written again at the cache-write price when the gap since the previous call exceeds the
     cache's lifetime. The transcript does not record the call that wrote the summary, so its cost is estimated:
     one cached read of the history, plus the summary's length (4 characters a token) as output. On the one
-    compaction where a running-cost record brackets it (2026-11-08, Substack Reader), the unexplained remainder
+    compaction where a running-cost record brackets it (2026-11-08), the unexplained remainder
     was $0.29 for an estimate of $0.23: it ran on the cache, not a cold rewrite."""
     f = a["facts"]
     removed = max((f["context_before_tokens"] or 0) - (f["context_after_tokens"] or 0), 0)
@@ -1207,6 +1305,17 @@ def print_plan(path, t, a, prices, est, est_probe, est_reuse, est_reuse_probe, c
               "session_model", "session_effort", "claude_code_version", "turns_available", "summary_chars",
               "reattached_files", "reattached_chars", "kept_messages", "kept_reply_chars", "session_attachments"):
         print(f"  {k}: {f[k]}")
+    if f["forked_from"] and f["fork_line"] and f["fork_line"] < a["boundary_line"]:
+        print(f"  ! This session is a fork (a \"btw\" side session) of {f['forked_from']}: lines 1 to "
+              f"{f['fork_line'] - 1} are copied from that session, and its own records start at line {f['fork_line']}. "
+              "The questions are drawn from the whole history before the compaction, parent's work included, "
+              "which a fork's summary may leave to the parent. Read the score as measuring both threads, not "
+              "the fork's own work alone (2026-11-21: a fork scored 35.4%, with 25 of 31 questions on the parent's work).")
+    if f["child_of"]:
+        print(f"  Started from another session ({f['child_of']}): Claude Code writes that session's id into the "
+              "environment block and the messaging instructions after a compaction, so a question on the parent's id "
+              "is answered from setup, not from the summary. The self-test counts it as setup, not as a leak, and "
+              "its run records it under answers_in_setup.")
     if os.environ.get("CLAUDE_CODE_SESSION_ID") == path.stem:
         print(f"  ! {FROM_EVALUATED}")
     if f["kept_reply_chars"] > cfg["kept_reply_warn_chars"]:
@@ -1214,7 +1323,10 @@ def print_plan(path, t, a, prices, est, est_probe, est_reuse, est_reuse_probe, c
               f"({f['kept_reply_chars']} characters). If it is a recap, a real score credits what it carries "
               "to the compaction, not to the summary alone.")
     print(f"Summary gate: {'passed' if gate['passed'] else 'FAILED'} "
-          f"({gate['chars']} characters, {gate['section_markers_found']} section markers)")
+          f"({gate['chars']} characters, {gate['section_markers_found']} English section names, "
+          f"{gate['numbered_sections']} numbered sections)")
+    if too_large_to_reopen(f, cfg):
+        print(f"  ! Too large to score: {too_large_to_reopen(f, cfg)}")
     print(f"Counterfactual window: {n_turns} turn(s) of {f['turns_available']} available")
     if n_turns == 1 and a["turns"] and len(a["turns"][0]["text"].strip()) <= cfg["replay_short_chars"]:
         msg = a["turns"][0]["text"].strip()
@@ -1280,7 +1392,9 @@ def self_test_scope(t, a):
     """The summary side's cut for the probe, and the records a self-test scrubs up to it."""
     sum_upto = max(a["setup_end_idx"], a["summary_idx"] or 0)
     cut = t.recs[sum_upto]["uuid"]
-    to_scrub = sorted({r["idx"] for r in a["kept"]} |
+    # A kept "<synthetic>" record is never sent to the model (2026-12-02: the request was the same size with and
+    # without it), so the leak check's control could never find its text and every self-test on a pair would stop.
+    to_scrub = sorted({r["idx"] for r in a["kept"] if not is_synthetic(t.recs[r["idx"]])} |
                       {r["idx"] for r in a["session_attachments"] if r["idx"] <= sum_upto})
     return sum_upto, cut, to_scrub
 
@@ -1305,8 +1419,13 @@ def cmd_leak_check(args, cfg):
         check, req_sum, req_null = leak_check(cfg, t, a, sum_upto, cut, override, sid, removed, model, copies)
         if args.items and req_sum and req_null:
             items = json.loads(Path(args.items).read_text())
-            check["answers_reachable"] = answers_reachable(items, req_sum, req_null, working_folders(t, sum_upto))
+            excused = []
+            check["answers_reachable"] = answers_reachable(items, req_sum, req_null, working_folders(t, sum_upto),
+                                                           setup_strings(t, a, sum_upto), excused)
+            check["answers_in_setup"] = excused
             print(f"  item answers still in the scrubbed request: {', '.join(check['answers_reachable']) or 'none'}")
+            if excused:
+                print(f"  item answers found only in setup records (not a leak): {', '.join(excused)}")
     finally:
         for p in copies:
             try:
@@ -1572,10 +1691,17 @@ def overview_rows(lines, cfg):
     for on the same questions. Anything else is left out and named, because an unvalidated score could not be
     told from an empty summary. Returns (rows in log order, [(compaction label, why left out)])."""
     bar = cfg["self_test_max_retention_pct"]
-    groups = {}
+    groups, pairs = {}, []
     for n, x in enumerate(lines, 1):
+        # Arms of a pair are copies compacted for an experiment, not compactions that happened: pair-report reads them.
+        pid = (x.get("pair") or {}).get("id")
+        if pid:
+            if pid not in pairs:
+                pairs.append(pid)
+            continue
         groups.setdefault((x.get("session_id", ""), x.get("boundary_line")), []).append((n, x))
-    rows, left_out = [], []
+    rows, left_out = [], [(f"pair {pid}", "paired copies, an experiment rather than a compaction that happened: "
+                                           "see pair-report") for pid in pairs]
     for (sid, bl), xs in groups.items():
         passes = fair_passes([x for _, x in xs], bar, sid, bl)
         roots = {run_root(p.get("run_dir")) for p in passes}
@@ -1600,21 +1726,43 @@ def overview_rows(lines, cfg):
     return rows, left_out
 
 
-def overview_cost(row, prices):
-    """The saving for one row: recomputed from the transcript, so a correction to the method reaches lines already
-    logged (they counted the eval's own calls until 2026-11-08); from the log only when the transcript is gone."""
+def overview_transcript(row):
+    """The row's transcript, or None when it is gone or unreadable."""
     hits = sorted(PROJECTS.glob(f"*/{row['sid']}.jsonl"))
     try:
-        if hits:
-            t = Transcript(hits[0])
+        return Transcript(hits[0]) if hits else None
+    except (SystemExit, OSError, ValueError, KeyError):
+        return None
+
+
+def overview_cost(row, prices, t):
+    """The saving for one row: recomputed from the transcript, so a correction to the method reaches lines already
+    logged (they counted the eval's own calls until 2026-11-08); from the log only when the transcript is gone."""
+    try:
+        if t is not None:
             return cost_side(t, analyze(t, row["line"]), prices)
     except (SystemExit, OSError, ValueError, KeyError):
         pass
     return row["x"].get("cost_side")
 
 
+def overview_fork(row, t):
+    """The parent's id when the row's compaction is in a forked ("btw") session, after the fork point: its
+    questions then cover the parent's work too, so its score does not measure the fork's compaction alone and
+    stays out of the totals. Read from the transcript, else from the run's facts (logged since 2026-11-26)."""
+    if t is not None:
+        ff, fl = t.forked_from, t.fork_line
+    else:
+        try:
+            f = json.loads((Path(row["x"]["run_dir"]) / "run.json").read_text()).get("facts", {})
+        except (OSError, ValueError, KeyError):
+            return None
+        ff, fl = f.get("forked_from"), f.get("fork_line")
+    return ff if ff and fl and fl < (row["line"] or 0) else None
+
+
 def build_overview(lines, cfg):
-    """A plain-language report across every logged compaction, in the shape Maxime approved on 2026-11-08
+    """A plain-language report across every logged compaction, in the shape approved on 2026-11-08
     (trials/2026-11_compaction-evals/overview-draft-2026-11-08.md): conclusion first, session names, what
     each kind of thing kept, what it means per setting, and what the data cannot support."""
     rows, left_out = overview_rows(lines, cfg)
@@ -1628,9 +1776,17 @@ def build_overview(lines, cfg):
 
     prices = load_prices()
     for r in rows:
-        r["cost"] = overview_cost(r, prices)
+        t = overview_transcript(r)
+        r["cost"] = overview_cost(r, prices, t)
+        r["fork"] = overview_fork(r, t)
         r["cats"] = r["x"].get("by_category") or {}
         r["tot"] = {k: sum(c.get(k, 0) for c in r["cats"].values()) for k in ("items", "kept", "distorted", "lost")}
+    # Forks are shown apart: their questions cover the parent's work too (2026-11-21: 25 of a fork's 31 questions).
+    forks = [r for r in rows if r["fork"]]
+    rows = [r for r in rows if not r["fork"]]
+    if not rows:
+        return ("# What your compactions gave up and what they saved\n\nEvery validated score is on a forked session, "
+                "whose questions cover its parent's work too, so there is no total to report.\n")
     tot = {k: sum(r["tot"][k] for r in rows) for k in ("items", "kept", "distorted", "lost")}
     missing = tot["distorted"] + tot["lost"]
     critical = sum(r["x"].get("critical_losses") or 0 for r in rows)
@@ -1786,6 +1942,15 @@ def build_overview(lines, cfg):
           + (f"; {no_at} of the {len(lines)} log lines have nothing else, so their settings may be wrong for the compaction." if no_at
              else "; each line also records what its transcript proves."), ""]
 
+    if forks:
+        L += ["## Forks, shown apart", "",
+              f"{len(forks)} validated score{'s are' if len(forks) != 1 else ' is'} on a forked (\"btw\") session, whose "
+              "transcript starts with the parent session's records. The questions are drawn from that whole history, the "
+              "parent's work included, which a fork's summary may leave to the parent. So these scores measure both threads, "
+              "not the fork's compaction alone, and they are not in the totals above.", ""]
+        L += [f"- **{r['name']}** (fork of {plain_name(r['fork'])}): kept {r['tot']['kept']} of {r['tot']['items']}, "
+              f"score {r['x'].get('retention_pct'):g}%, {r['x'].get('critical_losses')} critical." for r in forks] + [""]
+
     if left_out:
         L += ["## Compactions left out", ""] + [f"- {name}: {why}." for name, why in left_out] + [""]
 
@@ -1798,8 +1963,9 @@ def build_overview(lines, cfg):
     rng = (f", between {min(x['retention_pct'] for x in fair):g}% and {max(x['retention_pct'] for x in fair):g}%"
            if fair else "")
     L += [f"## The {len(lines)} runs behind this", "",
-          f"{len(reals)} real scores ({n} shown here, the other {len(reals) - n} superseded or not validated) and {len(tests)} "
-          f"self-tests. Of those self-tests, {len(fair)} are fair passes{rng}, and each of the {n} scores rests on one. "
+          f"{len(reals)} real scores ({n} in the totals, " + (f"{len(forks)} on forks shown apart, " if forks else "")
+          + f"the other {len(reals) - n - len(forks)} superseded or not validated) and {len(tests)} "
+          f"self-tests. Of those self-tests, {len(fair)} are fair passes{rng}, and each of the {n + len(forks)} scores rests on one. "
           f"{len(failed)} failed and {older} date from before the test was fair; they do not count."]
     return "\n".join(L) + "\n"
 
@@ -1842,11 +2008,31 @@ def cmd_run(args, cfg):
         sys.exit(f"Nothing was run. {FROM_EVALUATED} --from-evaluated-session runs anyway.")
     a = analyze(t, args.boundary_line)
     f = a["facts"]
+    pair = pair_tag = None
+    if args.pair:
+        # An arm of a pair: its own compaction only, its history still the pair's, and a real score only on the
+        # pair's one question set, so the two arms differ by their compaction alone.
+        pair = load_pair(args.pair)
+        arm_name, arm = pair_arm(pair, path.stem)
+        if a["boundary_line"] != arm["boundary_line"]:
+            sys.exit(f"Arm {arm_name}'s compaction is at line {arm['boundary_line']}; score that one.")
+        if prefix_hash(path, arm["n_prefix"]) != arm["prefix_md5"]:
+            sys.exit(f"Arm {arm_name}'s history before its compaction no longer matches the pair's: the copy changed.")
+        if args.summary_override is None:
+            if not args.reuse:
+                sys.exit("A paired arm is scored on the pair's one question set: pass --reuse <the self-test's folder>.")
+            src = json.loads((Path(args.reuse) / "run.json").read_text())
+            if (src.get("pair") or {}).get("id") != pair["id"]:
+                sys.exit("--reuse must name a run of this same pair, so both arms answer the same questions.")
+        pair_tag = {"id": pair["id"], "arm": arm_name, "dir": str(Path(args.pair).expanduser())}
     gate = summary_gate(a["summary_text"])
     if not gate["passed"] and not args.force:
         sys.exit("Summary gate failed: the compaction's summary does not look like a summary "
-                 f"({gate['chars']} characters, {gate['section_markers_found']} section markers). "
+                 f"({gate['chars']} characters, {gate['section_markers_found']} English section names, "
+          f"{gate['numbered_sections']} numbered sections). "
                  "Scoring it would measure the wrong thing. --force runs anyway.")
+    if too_large_to_reopen(f, cfg) and not args.force:
+        sys.exit(f"Nothing was run. {too_large_to_reopen(f, cfg)} --force runs anyway.")
     prices = load_prices()
     sess_model = args.answer_model or f["session_model"]
     if not sess_model:
@@ -1865,6 +2051,8 @@ def cmd_run(args, cfg):
         # A real score is trusted only once a gutted summary has scored low on the same compaction.
         _, logged = load_log(cfg, args.results_dir)
         passes = fair_passes(logged, cfg["self_test_max_retention_pct"], path.stem, a["boundary_line"])
+        if pair and not passes:
+            passes = pair_passes(logged, cfg["self_test_max_retention_pct"], pair)
         if passes:
             validated_by = passes[-1].get("run_dir")
         elif not args.unvalidated:
@@ -1895,7 +2083,7 @@ def cmd_run(args, cfg):
            "reattached": [{k: r[k] for k in ("line", "file", "chars")} for r in a["reattached"]],
            "kept": [{k: r[k] for k in ("line", "type", "chars")} for r in a["kept"]],
            "session_attachments": [{k: r[k] for k in ("line", "type")} for r in a["session_attachments"]],
-           "reattached_stripped": strip, "validated_by": validated_by}
+           "reattached_stripped": strip, "validated_by": validated_by, "pair": pair_tag}
     write_json(run_dir / "run.json", run)
     print(f"Run folder: {run_dir}")
 
@@ -1958,10 +2146,15 @@ def cmd_run(args, cfg):
         if strip:
             # A literal answer still in the scrubbed request is a route the scrub does not cover: it is
             # reported, and it fails the verdict when the item is scored.
-            reach = answers_reachable(items, req_sum, req_null, working_folders(t, sum_upto))
+            excused = []
+            reach = answers_reachable(items, req_sum, req_null, working_folders(t, sum_upto),
+                                      setup_strings(t, a, sum_upto), excused)
             run["leak_check"]["answers_reachable"] = reach
+            run["leak_check"]["answers_in_setup"] = excused
             write_json(run_dir / "run.json", run)
             print(f"  item answers still in the scrubbed request: {', '.join(reach) or 'none'}")
+            if excused:
+                print(f"  item answers found only in setup records (not a leak): {', '.join(excused)}")
 
         # Counterfactual, full side, while the full copy is warm in the cache.
         replies = {}
@@ -2026,7 +2219,7 @@ def cmd_run(args, cfg):
     incidents = None
     if a["incident_msgs"] and not args.reuse_incidents_skip:
         msgs = a["incident_msgs"][:40]
-        block = "\n\n".join(f"[{n}] {text_of(t.recs[i])[:1500]}" for n, i in enumerate(msgs, 1))
+        block = "\n\n".join(f"[{n}] {(text_of(t.recs[i]) or typed_while_working(t.recs[i]))[:1500]}" for n, i in enumerate(msgs, 1))
         rec = call("judge_incidents", prompt("incidents", ITEMS=render_items(items), MESSAGES=block),
                    judge, cfg["judge_effort"])
         try:
@@ -2117,6 +2310,8 @@ def cmd_run(args, cfg):
         log_line["validated_by"] = validated_by
     if self_test is not None:
         log_line["self_test_passed"] = self_test["passed"]
+    if pair_tag:
+        log_line["pair"] = pair_tag
     log = Path(args.results_dir or cfg["results_dir"]) / "log.jsonl"
     with open(log, "a") as fh:
         fh.write(json.dumps(log_line, ensure_ascii=False) + "\n")
@@ -2221,6 +2416,247 @@ def write_report(run_dir, run, rows):
     (Path(run_dir) / "report.md").write_text("\n".join(L) + "\n")
 
 
+# ---------------------------------------------------------------- paired copies
+
+# A pair is one session cut just before one of its compactions, copied twice, and each copy compacted
+# headless by `/compact`: arm A with the baseline instructions (none by default), arm B with the ones under
+# test. Both arms share every record before their compaction, so one question set and one self-test serve
+# both, and the only difference between their scores is the instructions. Measured 2026-12-02 on one session:
+# a headless copy compacts like a real session (compact_boundary, summary, kept messages), both arms start
+# from the same preTokens and keep the same messages, and `plan` reads either arm.
+
+def prefix_hash(path, n_lines):
+    """md5 of a transcript's first n_lines records with the session id blanked: what two arms of a pair share."""
+    recs = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                recs.append(line)
+            if len(recs) == n_lines:
+                break
+    if len(recs) < n_lines:
+        sys.exit(f"{path} holds {len(recs)} records, fewer than the {n_lines} the pair was made from.")
+    h = hashlib.md5()
+    for line in recs:
+        d = json.loads(line)
+        if "sessionId" in d:
+            d["sessionId"] = ""
+        h.update(json.dumps(d, sort_keys=True, ensure_ascii=False).encode())
+    return h.hexdigest()
+
+
+def load_pair(pair_dir):
+    p = Path(pair_dir).expanduser()
+    f = p / "pair.json" if p.is_dir() else p
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError) as e:
+        sys.exit(f"Could not read the pair at {pair_dir}: {e}")
+
+
+def pair_arm(pair, session_id):
+    for name, arm in pair["arms"].items():
+        if arm["session_id"] == session_id:
+            return name, arm
+    sys.exit(f"Session {session_id[:8]} is not an arm of pair {pair['id']}.")
+
+
+def pair_passes(lines, bar, pair):
+    """Fair self-test passes on any arm of the pair, each on that arm's own compaction. One counts for both
+    arms: they share every record before the compaction, the questions come from that shared history, and the
+    kept messages are the same (checked when the pair is made)."""
+    out = []
+    for arm in pair["arms"].values():
+        out += [x for x in fair_passes(lines, bar, arm["session_id"], arm["boundary_line"])
+                if (x.get("pair") or {}).get("id") == pair["id"]]
+    return out
+
+
+def kept_signature(uuids, by_uuid):
+    """What the messages kept after a summary say, as (type, md5 of their text), in order. Compared by content,
+    not by id: Claude Code may re-write a kept message as a new record with a new id (2026-12-02)."""
+    out = []
+    for u in uuids or []:
+        r = by_uuid.get(u)
+        if r is None:
+            out.append(("missing", u))
+            continue
+        # The whole content, not only its text blocks: two kept tool calls differ by their input.
+        content = json.dumps((r.get("message") or {}).get("content"), sort_keys=True, ensure_ascii=False)
+        out.append((r.get("type"), hashlib.md5(content.encode()).hexdigest()))
+    return out
+
+
+def compare_arms(items_a, items_b):
+    """Item by item, on the same question set: where arm B kept more, kept less, or the same as arm A.
+    Only items scored on both arms are compared (an item dropped as a bad question on one is not a result)."""
+    ids_a, ids_b = [x["id"] for x in items_a], [x["id"] for x in items_b]
+    if ids_a != ids_b:
+        return {"error": "the two arms were not scored on the same question set"}
+    rank = {"lost": 0, "distorted": 1, "kept": 2}
+    better, worse, same = [], [], 0
+    for x, y in zip(items_a, items_b):
+        if x.get("status") != "scored" or y.get("status") != "scored":
+            continue
+        d = {"id": x["id"], "severity": x.get("severity"), "category": x.get("category"),
+             "question": x.get("question"), "a": x["summary"], "b": y["summary"]}
+        if rank[y["summary"]] > rank[x["summary"]]:
+            better.append(d)
+        elif rank[y["summary"]] < rank[x["summary"]]:
+            worse.append(d)
+        else:
+            same += 1
+    return {"b_better": better, "b_worse": worse, "same": same, "compared": len(better) + len(worse) + same}
+
+
+def compact_copy(cfg, sid, text, model, effort):
+    """Resume a copy headless and send it `/compact [instructions]`. Tools, MCP servers and hooks are off;
+    the copy is kept (no --no-session-persistence), since the compaction must be written into it."""
+    wd, _ = work_project_dir(cfg)
+    cmd = [cfg["claude_bin"], "-p", "--resume", sid, "--tools", "", "--strict-mcp-config",
+           "--settings", '{"disableAllHooks":true}', "--autocompact", "1M", "--output-format", "json",
+           "--model", model] + (["--effort", effort] if effort else []) + [text]
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=str(wd), stdin=subprocess.DEVNULL,
+                       timeout=cfg["call_timeout_s"])
+    try:
+        d = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        d = {}
+    return {"returncode": p.returncode, "cost_usd_claude_code": d.get("total_cost_usd"),
+            "is_error": d.get("is_error", p.returncode != 0), "stderr": (p.stderr or "")[-2000:]}
+
+
+def cmd_pair(args, cfg):
+    if args.remove:
+        pair = load_pair(args.remove)
+        for arm in pair["arms"].values():
+            try:
+                os.remove(arm["transcript"])
+                print(f"removed {arm['transcript']}")
+            except FileNotFoundError:
+                print(f"already gone: {arm['transcript']}")
+        pair["copies_removed"] = now_iso()
+        write_json(Path(args.remove).expanduser() / "pair.json", pair)
+        return
+    if not args.instructions:
+        sys.exit("pair needs --instructions <file>: the instructions arm B compacts with.")
+    path = find_transcript(args.transcript, args.session)
+    t = Transcript(path)
+    a = analyze(t, args.boundary_line)
+    f = a["facts"]
+    model = args.model or f["session_model"]
+    if not model:
+        sys.exit("The session model could not be read from the transcript; pass --model.")
+    effort = args.effort or f["session_effort"]
+    texts = {"A": Path(args.baseline_instructions).read_text().strip() if args.baseline_instructions else "",
+             "B": Path(args.instructions).read_text().strip()}
+    stamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M")
+    pid = f"{stamp}_{path.stem[:8]}_L{a['boundary_line']}_{args.name}"
+    pdir = Path(args.results_dir or cfg["results_dir"]).expanduser() / "pairs" / pid
+    pdir.mkdir(parents=True, exist_ok=False)
+    pair = {"id": pid, "made": now_iso(), "source_session": path.stem, "source_boundary_line": a["boundary_line"],
+            "source_md5_read": t.prefix_md5, "model": model, "effort": effort, "name": args.name,
+            "instructions": {"A": args.baseline_instructions, "B": args.instructions},
+            "instructions_text": texts, "marker": args.marker, "replay_claude_code_version": claude_version(cfg),
+            "arms": {}}
+    print(f"Pair folder: {pdir}")
+    for name in ("A", "B"):
+        sid, dest, _, _ = make_copy(cfg, t, a["bi"] - 1)
+        n_prefix = sum(1 for line in open(dest, encoding="utf-8") if line.strip())
+        print(f"  arm {name}: compacting copy {sid[:8]} ({'with ' + str(pair['instructions'][name]) if texts[name] else 'default /compact'})",
+              flush=True)
+        res = compact_copy(cfg, sid, "/compact" + (" " + texts[name] if texts[name] else ""), model, effort)
+        arm = {"session_id": sid, "transcript": dest, "n_prefix": n_prefix, "prefix_md5": prefix_hash(dest, n_prefix),
+               "compact": res}
+        t2 = Transcript(dest)
+        if not t2.boundaries or t2.boundaries[-1] < n_prefix - 1:
+            pair["arms"][name] = arm
+            write_json(pdir / "pair.json", pair)
+            sys.exit(f"Arm {name}: the copy gained no compaction ({res['stderr'][-300:] or 'no error printed'}). "
+                     f"The copy is kept for inspection: {dest}")
+        a2 = analyze(t2)
+        arm.update({"boundary_line": a2["boundary_line"], "preTokens": a2["facts"]["preTokens"],
+                    "postTokens": a2["facts"]["postTokens"], "summary_chars": len(a2["summary_text"] or ""),
+                    # The messages Claude Code kept after the summary, as the boundary records them, and what they say.
+                    "kept": ((t2.recs[t2.boundaries[-1]].get("compactMetadata") or {})
+                             .get("preservedMessages") or {}).get("uuids"),
+                    "marker_found": (args.marker.lower() in (a2["summary_text"] or "").lower()) if args.marker else None})
+        arm["kept_signature"] = kept_signature(arm["kept"], {r["uuid"]: r for r in t2.recs if r.get("uuid")})
+        pair["arms"][name] = arm
+        write_json(pdir / "pair.json", pair)
+    A, B = pair["arms"]["A"], pair["arms"]["B"]
+    problems = []
+    if A["prefix_md5"] != B["prefix_md5"]:
+        problems.append("the two arms do not share the same history before their compaction")
+    if A["preTokens"] != B["preTokens"]:
+        problems.append(f"the arms compacted from different sizes ({A['preTokens']} vs {B['preTokens']})")
+    if A["kept_signature"] != B["kept_signature"]:
+        problems.append("Claude Code kept different messages after each summary, so one self-test cannot serve both")
+    if args.marker and A["marker_found"] == B["marker_found"]:
+        problems.append(f"the marker '{args.marker}' is {'in both' if A['marker_found'] else 'in neither'} summary, "
+                        "so it does not show the instructions reached arm B only")
+    pair["problems"] = problems
+    write_json(pdir / "pair.json", pair)
+    cost = sum(x["compact"]["cost_usd_claude_code"] or 0 for x in (A, B))
+    print(f"\nBoth arms compacted from {A['preTokens']:,} tokens: A to {A['postTokens']:,} ({A['summary_chars']:,} characters "
+          f"of summary), B to {B['postTokens']:,} ({B['summary_chars']:,}). Cost ${cost:.2f} (Claude Code's own figure).")
+    if args.marker:
+        print(f"Marker '{args.marker}': A {'found' if A['marker_found'] else 'absent'}, B {'found' if B['marker_found'] else 'absent'}.")
+    if problems:
+        print("Problems:\n  - " + "\n  - ".join(problems))
+    print(f"""
+Next, one question set for both arms (each step spends; plan prints the price):
+  1. self-test on arm A:  plant --session {A['session_id']} --out <file>, then
+                          run --pair {pdir} --session {A['session_id']} --summary-override <file> --counterfactual no
+  2. score arm A:         run --pair {pdir} --session {A['session_id']} --reuse <the self-test's folder>
+  3. score arm B:         run --pair {pdir} --session {B['session_id']} --reuse <the self-test's folder>
+  4. compare (free):      pair-report --pair {pdir}
+  5. remove the copies:   pair --remove {pdir}""")
+
+
+def cmd_pair_report(args, cfg):
+    pair = load_pair(args.pair)
+    _, lines = load_log(cfg, args.results_dir)
+    bar = cfg["self_test_max_retention_pct"]
+    passes = pair_passes(lines, bar, pair)
+    roots = {run_root(p.get("run_dir")) for p in passes}
+    latest = {}
+    for x in lines:
+        pr = x.get("pair") or {}
+        if pr.get("id") == pair["id"] and not is_self_test(x):
+            latest[pr.get("arm")] = x
+    print(f"Pair {pair['id']}: session {pair['source_session'][:8]}, compaction at line {pair['source_boundary_line']}, "
+          f"{pair['model']}. Arm A: {pair['instructions']['A'] or 'default /compact'}. Arm B: {pair['instructions']['B']}.")
+    for p in pair.get("problems") or []:
+        print(f"  ! {p}")
+    if set(latest) != {"A", "B"}:
+        sys.exit(f"Scored so far: {', '.join(sorted(latest)) or 'neither arm'}. Score both arms before comparing.")
+    xa, xb = latest["A"], latest["B"]
+    ra, rb = run_root(xa.get("run_dir")), run_root(xb.get("run_dir"))
+    if ra != rb:
+        sys.exit("The two arms were scored on different question sets (their --reuse leads to different runs), "
+                 "so they do not compare. Score both with --reuse of the same self-test.")
+    if ra not in roots:
+        print("  ! No fair self-test on this pair vouches for that question set: read the comparison as unvalidated.")
+    items = {}
+    for name, x in (("A", xa), ("B", xb)):
+        items[name] = json.loads((Path(x["run_dir"]) / "probe_scores.json").read_text())["items"]
+    cmp_ = compare_arms(items["A"], items["B"])
+    if cmp_.get("error"):
+        sys.exit(cmp_["error"])
+    print(f"\n| Arm | Score | Critical losses | Summary (tokens after) |\n|---|---|---|---|")
+    for name, x in (("A", xa), ("B", xb)):
+        print(f"| {name} | {x.get('retention_pct')}% | {x.get('critical_losses')} | {pair['arms'][name].get('postTokens')} |")
+    print(f"\nOn the {cmp_['compared']} items scored on both: B kept more on {len(cmp_['b_better'])}, less on "
+          f"{len(cmp_['b_worse'])}, the same on {cmp_['same']}.")
+    for title, rows in (("B better", cmp_["b_better"]), ("B worse", cmp_["b_worse"])):
+        if rows:
+            print(f"\n{title}:")
+            for d in rows:
+                print(f"  - [{d['id']}, severity {d['severity']}, {d['category']}] A {d['a']} -> B {d['b']}: {d['question']}")
+    print("\nOne pair is one session at one moment: read it as an indication, and the pairs together as the evidence.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", help="config file (default ~/.claude/compaction-evals/config.json)")
@@ -2249,7 +2685,7 @@ def main():
     p.add_argument("--results-dir")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--keep-copies", action="store_true")
-    p.add_argument("--force", action="store_true", help="run even if the summary gate fails")
+    p.add_argument("--force", action="store_true", help="run even if the summary gate fails or the session is too large to reopen")
     p.add_argument("--reuse-incidents-skip", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--from-evaluated-session", action="store_true",
                    help="run even though this is the session being evaluated (adds turns to the transcript it measures)")
@@ -2258,6 +2694,21 @@ def main():
     p.add_argument("--keep-reattached", action="store_true",
                    help="self-test only: keep the session's other routes (kept messages, re-attached files, "
                         "file notes, invoked skills); not the fair control, never passes")
+    p.add_argument("--pair", help="pair folder: score one arm of a pair (see the pair command)")
+    p = sub.add_parser("pair", help="copy a session before one compaction twice and compact each copy with "
+                                    "different instructions; spends two compactions")
+    target(p)
+    p.add_argument("--instructions", help="file: the instructions arm B compacts with")
+    p.add_argument("--baseline-instructions", help="file: arm A's instructions (default: plain /compact)")
+    p.add_argument("--name", default="pair", help="short name for the pair folder")
+    p.add_argument("--marker", help="a heading the instructions ask for: checks they reached arm B and not arm A")
+    p.add_argument("--model", help="compaction model (default: the session's)")
+    p.add_argument("--effort", help="compaction effort (default: the session's)")
+    p.add_argument("--results-dir")
+    p.add_argument("--remove", metavar="PAIR_DIR", help="delete a pair's two copies (the pair folder and log stay)")
+    p = sub.add_parser("pair-report", help="free: compare the two arms of a pair, item by item")
+    p.add_argument("--pair", required=True)
+    p.add_argument("--results-dir")
     p = sub.add_parser("leak-check", help="free: would a gutted self-test still let session content through?")
     target(p)
     p.add_argument("--summary-override", help="planted summary (default: the gutted one)")
@@ -2286,7 +2737,8 @@ def main():
     cfg = load_config(args.config)
     {"list": cmd_list, "plan": cmd_plan, "run": cmd_run, "plant": cmd_plant,
      "check-pricing": cmd_check_pricing, "self-test-status": cmd_self_test_status,
-     "leak-check": cmd_leak_check, "history": cmd_history, "tradeoff": cmd_tradeoff, "overview": cmd_overview}[args.cmd](args, cfg)
+     "leak-check": cmd_leak_check, "history": cmd_history, "tradeoff": cmd_tradeoff, "overview": cmd_overview,
+     "pair": cmd_pair, "pair-report": cmd_pair_report}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
