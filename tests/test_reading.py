@@ -106,22 +106,114 @@ check("scores that could not be read are said to be in neither group",
 check("versions compare as numbers", lambda: ce.version_key("2.1.99") < ce.version_key("2.1.345"))
 
 
-def transcript():
+def transcript(heading=None):
     import json
     import tempfile
     rows = [{"type": "user", "sessionId": "S", "message": {"content": "hi"}},
             {"type": "system", "subtype": "compact_boundary", "uuid": "b1", "sessionId": "S", "timestamp": "2026-01-01T00:00:00Z",
              "version": "2.1.300"},
+            {"type": "user", "isCompactSummary": True, "message": {"content": "1. Primary Request\n\n## Rules in force\n- none"}},
             {"type": "attachment", "attachment": {"type": "file"}}, {"type": "attachment", "attachment": {"type": "skill_listing"}},
             {"type": "attachment", "attachment": {"type": "queued_command"}},
             {"type": "assistant", "message": {"content": []}}, {"type": "attachment", "attachment": {"type": "edited_text_file"}}]
     path = Path(tempfile.mkdtemp()) / "S.jsonl"
     path.write_text("".join(json.dumps(x) + "\n" for x in rows))
-    return ce.compactions_in(path)
+    return ce.compactions_in(path, heading=heading)
 
 
 check("only what comes back before the first reply counts, setup and typed messages left out", lambda: transcript()[0]["types"] == {"file"})
 check("a session that is not a fork is read as such", lambda: transcript()[0]["in_fork"] is False)
+
+# 6. Summaries written with the user's own instructions, told apart by a heading those instructions ask for.
+H = "Rules in force"
+check("the heading is found however it is marked",
+      lambda: all(ce.has_heading(f"text\n{h}\n- a rule", H) for h in ("## Rules in force", "10. Rules in force:", "**Rules in force**", "Rules in force")))
+check("the same words inside a sentence are not a heading",
+      lambda: not ce.has_heading('It asks for a section\n- "Rules in force" was absent in A\nRules in force were kept', H))
+check("nothing is looked for when no heading is set", lambda: not ce.has_heading("## Rules in force", None))
+check("a transcript's summary is read for the heading", lambda: transcript(H)[0]["types"] == {"file", ce.INSTRUCTED})
+check("new instructions count as a change, like anything else",
+      lambda: flagged([comp(d, "pointer") for d in range(1, 13)], [comp(28, "pointer", ce.INSTRUCTED)] * 10) == {ce.INSTRUCTED: True}
+      and "now follow your own instructions" in age(0, 12, {ce.INSTRUCTED: True}))
+check("while only some recent summaries have them, it says the two are mixed",
+      lambda: "3 of the last 10 compactions were summarised with your own instructions" in " ".join(ce.age_lines(
+          {"recent": today, "changed": {}, "like": 9, "of": 9, "instructed": (3, 0), "newest_scored": "", "newer": 0}, cfg)))
+
+# 7. A reply the model wrote twice: the later version corrects the earlier one.
+ONE = '{"grades": [\n{"id":"I01","A":"kept","B":"lost","C":"kept","why":"a {brace} in a reason"},\n{"id":"I02","A":"kept","B":"kept","C":"kept"}\n]}'
+TWICE = ONE + "\n\nCorrection: I02 should read A kept, B lost, C kept. The corrected line is:\n\n" + ONE.replace('"B":"kept"', '"B":"lost"')
+FIX = ONE + '\n\nCorrection: {"grades": [{"id":"I02","A":"kept","B":"lost","C":"kept"}]}'
+
+
+def grades(text):
+    return {g["id"]: g["B"] for g in ce.parse_json(text)["grades"]}
+
+
+def refused(text):
+    try:
+        ce.parse_json(text)
+    except ValueError:
+        return True
+    return False
+
+
+check("a reply written once is read as before", lambda: grades(ONE) == {"I01": "lost", "I02": "kept"})
+check("a reply written twice is read, the correction wins", lambda: grades(TWICE) == {"I01": "lost", "I02": "lost"})
+check("the same in two fenced blocks",
+      lambda: grades("```json\n" + ONE + "\n```\nCorrected:\n```json\n" + ONE.replace('"B":"kept"', '"B":"lost"') + "\n```") == {"I01": "lost", "I02": "lost"})
+check("a brace in the sentence before a fenced reply does no harm", lambda: grades("Grades for {A, B, C}:\n```json\n" + ONE + "\n```") == {"I01": "lost", "I02": "kept"})
+check("a correction of one line keeps the other lines", lambda: grades(FIX) == {"I01": "lost", "I02": "lost"})
+check("answers written twice are merged the same way",
+      lambda: ce.parse_json('{"answers": {"I01": "a", "I02": "b"}} Corrected: {"answers": {"I02": "c"}}')["answers"] == {"I01": "a", "I02": "c"})
+check("a correction that cannot be read is refused, not ignored", lambda: refused(ONE + '\nCorrection:\n{"grades": [{"id":"I02","B":"lost"'))
+check("a broken reply is refused, its pieces are not taken for the whole", lambda: refused('{"messages": [{"n": 1, "incident": "none"}, {"n": 8", "incident": "none"}]}'))
+check("questions written twice are refused: they carry no id to merge on",
+      lambda: refused('{"items": [{"question": "a"}, {"question": "b"}]} Corrected: {"items": [{"question": "a"}]}'))
+
+# 8. No score when questions were not graded.
+ITEMS = [{"id": f"I{n:02d}", "category": "fact", "severity": 2, "question": "q", "answer": "a"} for n in range(1, 4)]
+FULL = {"summary": "kept", "full": "kept", "null": "lost"}
+check("every question graded: a score", lambda: ce.score_probe(ITEMS, {i["id"]: FULL for i in ITEMS})[1]["retention_pct"] == 100.0)
+check("one question not graded: no score, no count of critical losses",
+      lambda: (lambda s: (s["retention_pct"], s["critical_losses"], s["items_ungraded"]) == (None, None, 1))(
+          ce.score_probe(ITEMS, {"I01": FULL, "I02": FULL})[1]))
+
+ANSWERED = {"I01": "x", "I02": "UNKNOWN", "I03": "y"}
+check("every question answered, UNKNOWN included: nothing missing",
+      lambda: ce.unanswered(ITEMS, {"full": ANSWERED, "null": ANSWERED, "summary": ANSWERED}) == {})
+check("a side whose reply could not be read is named, with all its questions",
+      lambda: ce.unanswered(ITEMS, {"full": ANSWERED, "summary": {}}) == {"summary": ["I01", "I02", "I03"]})
+check("one question left out of a reply is named", lambda: ce.unanswered(ITEMS, {"full": {"I01": "x", "I03": "y"}}) == {"full": ["I02"]})
+
+# 9. The self-test skips records that hold no text, and only those.
+check("an empty permissions record holds nothing", lambda: not ce.holds_text({"type": "attachment", "attachment": {"type": "command_permissions", "allowedTools": []}}))
+check("a record of on/off switches holds nothing", lambda: not ce.holds_text({"type": "attachment", "attachment": {"type": "auto_mode", "on": True, "n": 2, "x": None}}))
+check("a record with text deep inside is kept", lambda: ce.holds_text({"type": "attachment", "attachment": {"type": "auto_mode", "rules": [{"name": "no push"}]}}))
+check("a record whose text is only in what the model reads is kept",
+      lambda: ce.holds_text({"type": "attachment", "attachment": {"type": "auto_mode", "on": True}, "rendered": [{"content": "rules"}]}))
+check("an empty message is kept, so the run still stops on it", lambda: ce.holds_text({"type": "assistant", "message": {"content": []}}))
+
+
+# 10. A `claude` command older than the session's model.
+def known(content, model):
+    import tempfile
+    f = Path(tempfile.mkdtemp()) / "claude"
+    f.write_bytes(content)
+    f.chmod(0o755)
+    return ce.knows_model({"claude_bin": str(f)}, model)
+
+
+# As found in the real files: names run into the text beside them, and a newer version drops some older names.
+ENGINE = b'\x00\xffclaude-opus-4-20250514-v1\x00claude-opus-5-5opus_prompt\x00claude-haiku-5-5us\x00claude-sonnet-5-6tier_8\x00'
+check("a model the command lists is known", lambda: known(ENGINE, "claude-opus-5-5") is True)
+check("a dated name or a context suffix does not matter",
+      lambda: known(ENGINE, "claude-haiku-5-5-20260901") is True and known(ENGINE, "claude-opus-5-5[1m]") is True)
+check("a model newer than any it lists is not known", lambda: known(ENGINE, "claude-opus-5-6") is False)
+check("an older model it no longer lists raises no warning", lambda: known(ENGINE, "claude-sonnet-5-5") is True and known(ENGINE, "claude-opus-5") is True)
+check("a date is not read as a version", lambda: known(b"claude-opus-4-20250514", "claude-opus-4-1") is False)
+check("a family it never names gives no verdict", lambda: known(ENGINE, "claude-fable-5-2") is None)
+check("a file that lists no model gives no verdict", lambda: known(b"#!/bin/sh\nexec claude-real", "claude-opus-5-6") is None)
+check("a command that is not found gives no verdict", lambda: ce.knows_model({"claude_bin": "no-such-claude-command"}, "claude-opus-5-6") is None)
 
 print(f"\n{len(FAILS)} failed: {', '.join(FAILS)}" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)

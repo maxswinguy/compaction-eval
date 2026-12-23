@@ -17,6 +17,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -60,6 +61,9 @@ DEFAULTS = {
     "reopen_max_tokens": 950000,
     "recent_window": 10,                     # "today's behaviour" is read from this many latest compactions
     "min_scores_to_conclude": 5,             # fewer scores like today's: no conclusion, score more
+    # A heading your own compaction instructions ask for (a PreCompact hook, say). A summary that has it counts as
+    # written with them, so scores from before and after the instructions are told apart. None: not looked for.
+    "instructions_heading": None,
     "capture_timeout_s": 180,                # the free request capture of the self-test's leak check
 }
 
@@ -130,14 +134,40 @@ def prompt(name, **subs):
 
 
 def parse_json(text):
-    """Pull the first JSON object out of a model reply (fenced or bare)."""
+    """Pull the JSON object out of a model reply (fenced or bare). A model sometimes writes its reply twice, the
+    second time with a correction (2026-12-22: 37 grades, "Correction: I27 should read...", then all 37 again), so
+    the objects that follow the first and share a key with it are merged into it, the later one winning. An object
+    that starts like the first and cannot be read raises: ignoring it would keep what the model took back."""
     if not text:
         raise ValueError("empty reply")
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    cand = m.group(1) if m else text[text.find("{"): text.rfind("}") + 1]
     # strict=False accepts raw control characters inside strings: an extractor quoting `du` output
     # copied a literal tab, and the strict parser killed the run (2026-11-21).
-    return json.loads(cand, strict=False)
+    dec = json.JSONDecoder(strict=False)
+    fence = re.search(r"```(?:json)?\s*(?=\{)", text)
+    found, end = dec.raw_decode(text, fence.end() if fence else max(text.find("{"), 0))
+    if not isinstance(found, dict):
+        raise ValueError("the reply is not a JSON object")
+    starts_alike = re.compile(r'\{\s*"(?:' + "|".join(re.escape(k) for k in found) + r')"\s*:') if found else None
+    while starts_alike and (m := starts_alike.search(text, end)):
+        later, end = dec.raw_decode(text, m.start())
+        merge_reply(found, later)
+    return found
+
+
+def merge_reply(found, later):
+    """Apply a later version of a reply to an earlier one, in place. Lists are matched on their entries' id (or
+    message number), so a correction of one line keeps the others; a list with neither cannot be matched."""
+    for k, v in later.items():
+        old = found.get(k)
+        if isinstance(old, dict) and isinstance(v, dict):
+            old.update(v)
+        elif isinstance(old, list) and isinstance(v, list):
+            key = next((c for c in ("id", "n") if all(isinstance(x, dict) and c in x for x in old + v)), None)
+            if key is None:
+                raise ValueError(f"the reply gives \"{k}\" twice, with nothing to match the two versions on")
+            found[k] = list({**{x[key]: x for x in old}, **{x[key]: x for x in v}}.values())
+        else:
+            found[k] = v
 
 
 def write_json(path, data):
@@ -581,6 +611,20 @@ def _scrub_strings(o, removed, keep_keys=("type",)):
     return o
 
 
+def holds_text(d):
+    """Whether a record can carry session content. An attachment made only of switches, numbers and empty lists holds
+    nothing to remove: an empty permissions list (2026-12-22), an auto-mode record of on/off switches (2026-12-23).
+    Any text found anywhere in it, its type apart, counts; so does any other kind of record."""
+    if d.get("type") != "attachment":
+        return True
+
+    def text_in(o):
+        if isinstance(o, str):
+            return bool(o.strip())
+        return any(map(text_in, o.values() if isinstance(o, dict) else o)) if isinstance(o, (dict, list)) else False
+    return text_in({k: v for k, v in (d.get("attachment") or {}).items() if k != "type"}) or text_in(d.get("rendered"))
+
+
 def scrub_record(d):
     """Remove the session's own content from one record, in place (self-test only). Returns the original
     strings removed. An attachment loses every string in `attachment` and in `rendered` (the text the
@@ -869,6 +913,44 @@ def claude_version(cfg):
                               timeout=60).stdout.strip()
     except Exception as e:
         return f"unknown ({e})"
+
+
+MODEL_NAME = rb"claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?!\d)(?:-(\d{1,2})(?!\d))?"
+
+
+def knows_model(cfg, model):
+    """Whether the `claude` command is recent enough for this model: its own file names that version of the model's
+    family, or a later one. Whole names are not compared, because the file runs them together with other text
+    ("claude-sonnet-5-5us"). None when it cannot be told: the command is not found, the model's name does not follow
+    the pattern, or the file names no model of that family (a wrapper script)."""
+    import mmap
+    version = lambda m: (int(m.group(2)), int(m.group(3) or 0))
+    found = shutil.which(os.path.expanduser(cfg["claude_bin"]))
+    want = re.match(MODEL_NAME, (model or "").encode())
+    if not found or not want:
+        return None
+    seen = False
+    try:
+        with open(os.path.realpath(found), "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            for m in re.finditer(MODEL_NAME, mm):
+                if m.group(1) == want.group(1):
+                    seen = True
+                    if version(m) >= version(want):
+                        return True
+    except (OSError, ValueError):
+        return None
+    return False if seen else None
+
+
+def unknown_model_lines(cfg, models):
+    """One warning when the `claude` command is older than a model the run calls."""
+    unknown = [m for m in dict.fromkeys(models) if knows_model(cfg, m) is False]
+    if not unknown:
+        return []
+    return [f"  ! The `claude` command this run uses ({claude_version(cfg)}) does not know {', '.join(unknown)}: it is "
+            "older than the model. The run may still work (it passes the name on as it is), but settings Claude Code "
+            "keeps per model may differ from the session's. Run `claude update`, or set `claude_bin` in the config to "
+            "a newer one."]
 
 
 class Caller:
@@ -1219,12 +1301,15 @@ def score_probe(items, grades):
         c["items"] += 1
         c[r["summary"]] += 1
     critical = [r["id"] for r in valid if r["severity"] == 2 and r["summary"] != "kept"]
+    ungraded = sum(1 for r in rows if r["status"] == "ungraded")
+    # With questions left ungraded, what is left is not the question set: 8 graded of 37 once read 100%, and the
+    # full set 96.7% (2026-12-22). So there is no score, rather than one on the questions that happened to be graded.
     return rows, {
         "items_extracted": len(items), "items_scored": len(valid),
         "items_dropped": sum(1 for r in rows if r["status"].startswith("dropped")),
-        "items_ungraded": sum(1 for r in rows if r["status"] == "ungraded"),
-        "retention_pct": round(100 * got / wsum, 1) if wsum else None,
-        "critical_losses": len(critical), "critical_loss_ids": critical, "by_category": by_cat,
+        "items_ungraded": ungraded,
+        "retention_pct": round(100 * got / wsum, 1) if wsum and not ungraded else None,
+        "critical_losses": None if ungraded else len(critical), "critical_loss_ids": critical, "by_category": by_cat,
     }
 
 
@@ -1253,6 +1338,17 @@ def ask_answers(call, label, items, model, effort, session=None, cut=None):
     except Exception as e:
         print(f"    ! could not read answers from {label}: {e}")
         return {}
+
+
+SIDE_NAMES = {"summary": "the agent after the compaction", "full": "the agent with the full history",
+              "null": "the agent with no session"}
+
+
+def unanswered(items, answers):
+    """The questions a side's reply gave no answer to, by side. The prompt asks for UNKNOWN when an agent does not
+    know, so a missing answer means the reply was cut, failed or could not be read, not that something was forgotten."""
+    out = {side: [it["id"] for it in items if it["id"] not in (got or {})] for side, got in answers.items()}
+    return {side: ids for side, ids in out.items() if ids}
 
 
 def judge_pair(call, label, items, message, a_text, b_text, judge, effort, rng, a_side, b_side):
@@ -1347,6 +1443,8 @@ def print_plan(path, t, a, prices, est, est_probe, est_reuse, est_reuse_probe, c
           f"{gate['numbered_sections']} numbered sections)")
     if too_large_to_reopen(f, cfg):
         print(f"  ! Too large to score: {too_large_to_reopen(f, cfg)}")
+    for line in unknown_model_lines(cfg, [f["session_model"], cfg["extractor_model"], judge_model(cfg, f["session_model"])]):
+        print(line)
     print(f"Counterfactual window: {n_turns} turn(s) of {f['turns_available']} available")
     if n_turns == 1 and a["turns"] and len(a["turns"][0]["text"].strip()) <= cfg["replay_short_chars"]:
         msg = a["turns"][0]["text"].strip()
@@ -1416,6 +1514,8 @@ def self_test_scope(t, a):
     # without it), so the leak check's control could never find its text and every self-test on a pair would stop.
     to_scrub = sorted({r["idx"] for r in a["kept"] if not is_synthetic(t.recs[r["idx"]])} |
                       {r["idx"] for r in a["session_attachments"] if r["idx"] <= sum_upto})
+    # A record with no text would never count as scrubbed, and the run stops when one is not.
+    to_scrub = [i for i in to_scrub if holds_text(t.recs[i])]
     return sum_upto, cut, to_scrub
 
 
@@ -1626,6 +1726,11 @@ def cmd_history(args, cfg):
                                  f"figure ${tb} is right")
             except (OSError, ValueError):
                 notes.append("run folder not found")
+            else:
+                left = (saved.get("probe") or {}).get("items_ungraded")
+                if left:
+                    notes.append(f"{left} of {saved['probe'].get('items_extracted')} questions were never graded, so this "
+                                 "score describes the others only: do not use it")
             if not is_self_test(x) and x.get("divergence_mean") is not None:
                 notes.append(f"replay divergence {x.get('divergence_mean')}, noise {x.get('noise_floor')}")
             print(f"{head}: {reading}" + ("".join(f"; {m}" for m in notes)) + ".")
@@ -1755,14 +1860,24 @@ def overview_rows(lines, cfg):
 # it, or nearly all lack it, and an earlier stretch of scores was clearly the other way. What leaves no trace (how
 # the summary is written, when a compaction fires) is invisible here, so newer versions are pointed out as well.
 
-COMES_BACK = {"file": ("recent files are put back", "recent files are no longer put back"),
+INSTRUCTED = "summary_instructions"     # not a record: the summary has the heading the user's instructions ask for
+COMES_BACK = {INSTRUCTED: ("summaries now follow your own instructions", "summaries no longer follow your own instructions"),
+              "file": ("recent files are put back", "recent files are no longer put back"),
               "compact_file_reference": ("pointers to files are left", "pointers to files are no longer left"),
               "invoked_skills": ("the skills in use are put back", "the skills in use are no longer put back"),
               "task_status": ("background tasks are listed", "background tasks are no longer listed")}
 
 
-def compactions_in(path, only_line=None):
-    """Each compaction of a transcript, read quickly: when, which version, what came back before the first reply."""
+def has_heading(text, heading):
+    """Whether a summary has this heading on a line of its own. The words inside a sentence do not count: a session
+    about compaction mentions them."""
+    return bool(heading) and re.search(rf"(?im)^[ \t]*(?:#+[ \t]*|\d+\.[ \t]*)?\**{re.escape(heading)}\**:?\**[ \t]*$",
+                                       text or "") is not None
+
+
+def compactions_in(path, only_line=None, heading=None):
+    """Each compaction of a transcript, read quickly: when, which version, what came back before the first reply, and
+    whether the summary has the heading that the user's own instructions ask for."""
     out, cur, first_id = [], None, None
     with open(path, "rb") as fh:
         for n, raw in enumerate(fh, 1):
@@ -1785,6 +1900,9 @@ def compactions_in(path, only_line=None):
                 ty = (d.get("attachment") or {}).get("type")
                 if ty not in GENERIC_ATTACHMENTS | USER_ATTACHMENTS:
                     cur["types"].add(ty)
+            elif cur is not None and d.get("isCompactSummary"):
+                if has_heading(text_of(d), heading):
+                    cur["types"].add(INSTRUCTED)
             elif cur is not None and d.get("type") == "assistant" and not d.get("isSidechain"):
                 cur = None
                 if only_line is not None:
@@ -1804,7 +1922,7 @@ def latest_compactions(cfg, n):
             if oldest and p.stat().st_mtime < oldest.timestamp():
                 break   # nothing in an older file can be more recent
         try:
-            for c in compactions_in(p):
+            for c in compactions_in(p, heading=cfg.get("instructions_heading")):
                 if parse_ts(c["at"]):
                     found.setdefault(c["uuid"] or (p.name, c["line"]), c)
         except (OSError, ValueError):
@@ -1812,12 +1930,12 @@ def latest_compactions(cfg, n):
     return sorted(found.values(), key=lambda c: c["at"])[-n:]
 
 
-def row_behaviour(row):
+def row_behaviour(row, heading=None):
     """What came back after a scored compaction: from its transcript, else from what the run recorded, else None."""
     x = row["x"]
     for p in sorted(PROJECTS.glob(f"*/{row['sid']}.jsonl"))[:1]:
         try:
-            got = compactions_in(p, row["line"])
+            got = compactions_in(p, row["line"], heading)
             if got:
                 return got[0]
         except OSError:
@@ -1864,7 +1982,7 @@ def score_age(rows, cfg):
     """How the scored compactions compare with the latest ones on this computer. Marks each row `like_today`."""
     recent = latest_compactions(cfg, cfg["recent_window"])
     for r in rows:
-        r["behaviour"] = row_behaviour(r)
+        r["behaviour"] = row_behaviour(r, cfg.get("instructions_heading"))
     changed = what_changed([r["behaviour"] for r in rows], recent, cfg["recent_window"])
     for r in rows:
         b = r["behaviour"]
@@ -1876,6 +1994,8 @@ def score_age(rows, cfg):
     newest = max(scored, default=())
     return {"recent": recent, "changed": changed, "like": sum(r["like_today"] for r in rows), "of": len(rows),
             "unknown": sum(r["behaviour"] is None for r in rows) if changed else 0,
+            "instructed": (sum(INSTRUCTED in c["types"] for c in recent),
+                           sum(INSTRUCTED in (r["behaviour"] or {}).get("types", ()) for r in rows)),
             "newest_scored": ".".join(map(str, newest)),
             "newer": sum(version_key(c["version"]) > newest for c in recent) if newest else 0}
 
@@ -1896,6 +2016,10 @@ def age_lines(age, cfg):
     else:
         out.append(f"Your {age['of']} score{'s' if age['of'] != 1 else ''} and your last {len(recent)} compactions "
                    f"(Claude Code {span}) show no difference in what comes back afterwards.")
+    with_recent, with_scored = age.get("instructed") or (0, 0)
+    if with_recent + with_scored and INSTRUCTED not in age["changed"]:
+        out.append(f"{with_recent} of the last {len(recent)} compactions were summarised with your own instructions, against "
+                   f"{with_scored} of the {age['of']} scored: the two are not told apart yet, so compare with care.")
     if age.get("unknown"):
         out.append(f"{age['unknown']} more could not be read, so they count in neither group.")
     if age["like"] < cfg["min_scores_to_conclude"]:
@@ -2299,6 +2423,27 @@ def cmd_run(args, cfg):
     write_json(run_dir / "run.json", run)
     print(f"Run folder: {run_dir}")
 
+    def refuse(why, where, reusable, **more):
+        """End the run with no score and no log line: what is missing would otherwise read as a result."""
+        spent = round(sum(c["cost_usd_table"] or 0 for c in call.ledger), 2)
+        run.update({"finished": now_iso(), "refused": why, "calls": call.ledger, **more,
+                    "cost": {"actual_usd_table": spent, "failed_calls": [c["label"] for c in call.ledger if c["is_error"]]}})
+        write_json(run_dir / "run.json", run)
+        sys.exit(f"No score: {why}. Nothing was logged; ${spent} at API prices was spent. See {where}. "
+                 + (f"The same command with --reuse \"{run_dir}\" asks again without paying for the questions and the "
+                    "full-history answers a second time." if reusable else "Run it again"
+                    + (" without this --reuse folder, whose answers are incomplete." if args.reuse else ".")))
+
+    def refuse_unanswered(answers):
+        missing = unanswered(items, answers)
+        if missing:
+            refuse("; ".join(f"{len(ids)} of {len(items)} questions got no answer from {SIDE_NAMES[side]}"
+                             for side, ids in missing.items())
+                   + ", so its reply was cut or could not be read, and a score would count that as forgotten",
+                   run_dir / "calls", not {"full", "null"} & set(missing))
+    for line in unknown_model_lines(cfg, [sess_model, cfg["extractor_model"], judge]):
+        print(line)
+
     # The two copies. Full side: everything before the compaction, plus the real post-compaction
     # turns needed by the counterfactual, re-attached after the last pre-compaction message.
     need = a["turns"][:n_turns]
@@ -2355,6 +2500,7 @@ def cmd_run(args, cfg):
             answers = {"full": ask_answers(call, "probe_full", items, sess_model, sess_effort,
                                            session=full_sid, cut=a["pre_leaf_uuid"])}
         write_json(run_dir / "items.json", items)
+        refuse_unanswered(answers)
         if strip:
             # A literal answer still in the scrubbed request is a route the scrub does not cover: it is
             # reported, and it fails the verdict when the item is scored.
@@ -2390,6 +2536,7 @@ def cmd_run(args, cfg):
         if "null" not in answers:
             answers["null"] = ask_answers(call, "probe_null", items, sess_model, sess_effort)
         write_json(run_dir / "answers.json", answers)
+        refuse_unanswered(answers)
     finally:
         if not args.keep_copies:
             for p in run["copies"]:
@@ -2405,6 +2552,9 @@ def cmd_run(args, cfg):
     grades = run_probe_judge(call, items, answers, judge, cfg["judge_effort"], rng)
     rows, probe = score_probe(items, grades)
     write_json(run_dir / "probe_scores.json", {"summary": probe, "items": rows})
+    if probe["items_ungraded"]:
+        refuse(f"{probe['items_ungraded']} of {probe['items_extracted']} questions were not graded, so a score would "
+               "describe the others only", run_dir / "calls" / "judge_probe.json", True, probe=probe)
     lost = [r for r in rows if r["status"] == "scored" and r["summary"] != "kept"]
     kept = [r for r in rows if r["status"] == "scored" and r["summary"] == "kept"]
     note = None
@@ -2468,12 +2618,10 @@ def cmd_run(args, cfg):
         reasons = []
         if not strip:
             reasons.append("the session's other routes were kept (--keep-reattached), so this is not the fair control")
-        # A failed or unreadable call leaves answers empty, and an empty answer scores 0%: the score a pass needs.
+        # Unreadable answers and grades end the run before this point; a failed call further on still counts here.
         failed = [c["label"] for c in call.ledger if c["is_error"]]
         if failed:
             reasons.append("model calls failed, so the score cannot be trusted: " + ", ".join(failed))
-        if not answers.get("summary") and "probe_summary" not in failed:
-            reasons.append("the summary-side answers could not be read, so the score cannot be trusted")
         if full_compacted:
             reasons.append("the full side compacted when reopened, so it did not have the session's history: "
                            + ", ".join(c["label"] for c in full_compacted))
@@ -2515,7 +2663,8 @@ def cmd_run(args, cfg):
         "prices_taken": prices["taken"], "run_dir": str(run_dir),
         "reattached_files": f["reattached_files"], "reattached_stripped": strip,
         "kept_messages": f["kept_messages"], "kept_reply_chars": f["kept_reply_chars"],
-        "comes_back": f["comes_back"], "boundary_at": f["boundary_at"],
+        "comes_back": f["comes_back"] + ([INSTRUCTED] if has_heading(a["summary_text"], cfg.get("instructions_heading")) else []),
+        "boundary_at": f["boundary_at"],
         "in_fork": bool(f["forked_from"] and (f["fork_line"] or 0) < a["boundary_line"]),
         "records_scrubbed": run.get("reattached_blanked") if strip else 0,
         "full_side_compacted": bool(full_compacted),
@@ -2749,6 +2898,11 @@ def cmd_pair(args, cfg):
                 print(f"removed {arm['transcript']}")
             except FileNotFoundError:
                 print(f"already gone: {arm['transcript']}")
+            # Claude Code keeps a folder named after the copy beside it; only a folder in the eval's own project goes.
+            side = Path(arm["transcript"]).with_suffix("")
+            if side.name == arm["session_id"] and side.parent == work_project_dir(cfg)[1] and side.is_dir():
+                shutil.rmtree(side)
+                print(f"removed {side}")
         pair["copies_removed"] = now_iso()
         write_json(Path(args.remove).expanduser() / "pair.json", pair)
         return

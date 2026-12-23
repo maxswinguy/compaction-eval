@@ -72,7 +72,7 @@ git clone https://github.com/maxswinguy/compaction-eval ~/.claude/skills/compact
 
 Claude Code finds skills in `~/.claude/skills/` on its own; there is nothing to register.
 
-The script runs the command-line `claude`, which keeps its own sign-in, separate from the desktop app's. If it is signed out, the run stops before spending anything and says so; run `claude auth login` in a terminal, then run again.
+The script runs the command-line `claude`, which keeps its own sign-in, separate from the desktop app's. If it is signed out, the run stops before spending anything and says so; run `claude auth login` in a terminal, then run again. If it is older than the model of the session you score, `plan` and `run` say so: update it with `claude update`, or name a newer one in `claude_bin`.
 
 ## Use
 
@@ -133,7 +133,7 @@ Everything that decides the score is a plain file:
 
 - `prompts/` holds the instructions given to the extractor, the answering agents and the judges. Change what counts as "must carry" in `prompts/extract.md`.
 - The severity weights (1, 2, 4) and the credit for a distorted answer (0.5) are at the top of `scripts/compaction_eval.py`.
-- `config.json` sets the extractor and judge models, the number of turns replayed, the results folder, and how the age of your scores is judged (`recent_window`, `min_scores_to_conclude`).
+- `config.json` sets the extractor and judge models, the number of turns replayed, the results folder, and how the age of your scores is judged (`recent_window`, `min_scores_to_conclude`). If you give Claude Code your own compaction instructions, set `instructions_heading` to a heading they ask for, so that scores from before and after are told apart.
 
 If you change the scoring, start a new log file: scores from different rules don't compare. `python3 tests/test_reading.py` and `python3 tests/test_pairs.py` check the script for free.
 

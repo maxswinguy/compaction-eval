@@ -2,6 +2,27 @@
 
 What changed in compaction-eval, newest first.
 
+## 23 December 2026
+
+### Added
+
+- **Scores before and after your own compaction instructions are told apart.** Set `instructions_heading` in `config.json` to a heading your instructions ask for. The age check then treats summaries written with them as a separate behaviour. Off by default.
+- **A warning when the `claude` command is older than the session's model**, in `plan` and `run`.
+
+### Changed
+
+- **Prices** for Opus 5.6 and Sonnet 5.6, read on 22 December 2026. The default question writer and judge stay on Opus 5.5 and Sonnet 5.5, so new scores compare with earlier ones.
+
+### Fixed
+
+- **No score when questions were not graded.** A run whose judge left questions ungraded could still show a score, on the few that were. It now stops, logs nothing, and says how to ask again without paying for everything twice. `history` marks an older score made that way.
+- **No score when an agent's answers are missing.** A reply that was cut or could not be read used to count as forgotten in a real score. The run now stops before grading and logs nothing.
+- **A reply written twice is read.** When a model repeats its reply with a correction, the later version wins, line by line. A correction that can't be read is refused instead of being ignored.
+- **Records with no text no longer stop a self-test.** An empty permissions list, or a record of on/off switches, has nothing to remove.
+- `pair --remove` now also removes the folder Claude Code keeps beside each copy.
+
+No earlier score changes, apart from any made with questions left ungraded: `history` marks those.
+
 ## 19 December 2026, later the same day
 
 ### Added
